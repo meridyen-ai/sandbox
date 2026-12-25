@@ -15,9 +15,10 @@ from asyncpg import Connection, Pool
 
 from sandbox.connectors.base import BaseConnector, QueryResult
 from sandbox.connectors.host_policy import verify_peer, vet_destination
+from sandbox.connectors.limits import ResultLimit
 from sandbox.connectors.tls import build_ssl_context, resolve_ssl_mode
 from sandbox.core.config import DatabaseConnectionConfig
-from sandbox.core.exceptions import ConnectionError, SQLExecutionError
+from sandbox.core.exceptions import BusyError, ConnectionError, SQLExecutionError
 from sandbox.core.logging import get_logger
 
 logger = get_logger(__name__)
@@ -214,10 +215,11 @@ class PostgreSQLConnector(BaseConnector[Connection]):
         _set(socket.IPPROTO_TCP, "TCP_USER_TIMEOUT", self._TCP_USER_TIMEOUT_MS)
 
     async def close_connection(self, conn: Connection) -> None:
-        """Close a PostgreSQL connection."""
+        """Close a PostgreSQL connection, waiting only so long for a dead server."""
         try:
-            await conn.close()
+            await conn.close(timeout=self._END_TRANSACTION_TIMEOUT_S)
         except Exception as e:
+            conn.terminate()
             self._logger.warning(
                 "connection_close_error",
                 connection_id=self.connection_id,
@@ -229,8 +231,10 @@ class PostgreSQLConnector(BaseConnector[Connection]):
         conn: Connection,
         query: str,
         parameters: dict[str, Any] | None = None,
+        limit: ResultLimit | None = None,
     ) -> QueryResult:
         """Execute a query and return results."""
+        limit = limit or ResultLimit()
         try:
             # Convert named parameters to positional if needed
             if parameters:
@@ -240,7 +244,10 @@ class PostgreSQLConnector(BaseConnector[Connection]):
 
             # Execute query
             stmt = await conn.prepare(query)
-            records = await stmt.fetch(*args)
+            if stmt.get_attributes():
+                await self._read_rows(conn, stmt, query, args, limit)
+            else:
+                await stmt.fetch(*args)
 
             # Extract column info
             columns = [attr.name for attr in stmt.get_attributes()]
@@ -249,16 +256,16 @@ class PostgreSQLConnector(BaseConnector[Connection]):
                 for attr in stmt.get_attributes()
             ]
 
-            # Convert records to tuples
-            rows = [tuple(r) for r in records]
-
             return QueryResult(
                 columns=columns,
                 column_types=column_types,
-                rows=rows,
-                row_count=len(rows),
+                rows=limit.rows,
+                row_count=len(limit.rows),
+                truncated=limit.truncated,
             )
 
+        except BusyError:
+            raise
         except asyncpg.PostgresSyntaxError as e:
             raise SQLExecutionError(
                 f"SQL syntax error: {e}",
@@ -286,6 +293,103 @@ class PostgreSQLConnector(BaseConnector[Connection]):
                 cause=e,
             )
 
+    async def _drop_cancelled(self, conn: Connection) -> None:
+        """Drop a connection whose query was cancelled. Closing sends the
+        server its cancel request first; ``terminate`` alone would throw that
+        request away and leave the query running."""
+        try:
+            await conn.close(timeout=self._END_TRANSACTION_TIMEOUT_S)
+        except BaseException:
+            conn.terminate()
+            raise
+
+    async def _read_rows(
+        self, conn: Connection, stmt: Any, query: str, args: Any, limit: ResultLimit
+    ) -> None:
+        """Read no more than the limit keeps.
+
+        PostgreSQL runs a statement read in pieces (a portal with a row count,
+        or a cursor) without parallel workers, so the query is first read whole,
+        bounded inside the database. Only a result too large for that is read in
+        pieces through a portal.
+        """
+        if not conn.is_in_transaction():
+            async with conn.transaction():
+                await self._read_rows(conn, stmt, query, args, limit)
+            return
+        if await self._read_whole(conn, query, args, len(stmt.get_attributes()), limit):
+            return
+        cursor = await stmt.cursor(*args)
+        while True:
+            batch = await cursor.fetch(limit.batch_size)
+            if not batch or not limit.add(batch):
+                return
+
+    @staticmethod
+    def _bounded_sql(query: str, max_rows: int, budget: int, columns: int) -> str:
+        """``query`` with the database stopping the rows after ``max_rows + 1``,
+        or after the row at which their size passes ``budget``. A row's size is
+        PostgreSQL's plus what Python adds to each of its values."""
+        query = query.rstrip().rstrip(";")
+        return (
+            "SELECT * FROM ("
+            "SELECT _m.*, sum(_m.__sbx_row) OVER (ROWS UNBOUNDED PRECEDING) AS __sbx_total FROM ("
+            "SELECT _q.*, coalesce(pg_column_size(_q.*), 0) "
+            f"+ {int(columns) * PostgreSQLConnector._VALUE_OVERHEAD_BYTES} AS __sbx_row "
+            f"FROM (\n{query}\n) AS _q "
+            f"LIMIT {int(max_rows) + 1}"
+            ") AS _m) AS _b "
+            f"WHERE _b.__sbx_total - _b.__sbx_row <= {int(budget)}"
+        )
+
+    async def _read_whole(
+        self, conn: Connection, query: str, args: Any, columns: int, limit: ResultLimit
+    ) -> bool:
+        """Read the result in one go, as a parallel plan needs; False, with
+        nothing read, when the database will not take the query inside another
+        (SHOW, EXPLAIN, a server without these functions) or the result is
+        larger than one go may hold.
+
+        An error from running the query is the query's own and is raised: it
+        is not run a second time. Whether a result was cut is decided only by
+        ``limit``: one that reached the size bound here is read again in
+        pieces, which tells a last row from one that has more behind it.
+        """
+        budget = min(limit.max_bytes, self._ONE_GO_BYTES)
+        attempt = conn.transaction()  # a savepoint, so a refusal costs nothing
+        await attempt.start()
+        try:
+            statement = await conn.prepare(
+                self._bounded_sql(query, limit.max_rows, budget, columns)
+            )
+        except asyncpg.PostgresError:
+            await attempt.rollback()
+            return False
+        try:
+            records = await statement.fetch(*args)
+        except asyncpg.PostgresError:
+            try:
+                await attempt.rollback()
+            except Exception:
+                pass  # the query's error is the one to report
+            raise
+        if records and records[-1][-1] > budget:
+            await attempt.rollback()  # whatever the query did is undone
+            return False
+        await attempt.commit()
+        records.reverse()
+        more = True
+        while records and more:
+            batch = [records.pop() for _ in range(min(len(records), 1000))]
+            more = limit.add(batch, lambda record: tuple(record)[:-2])
+        return True
+
+    # One uninterrupted read is not counted against the in-flight budget, so it
+    # is small at every container size (see connectors/limits.py).
+    _ONE_GO_BYTES = 16 * 1024 * 1024
+    # What Python holds for a value beyond the bytes PostgreSQL counts.
+    _VALUE_OVERHEAD_BYTES = 48
+
     # Set once a server has answered BEGIN READ ONLY with "no such syntax":
     # a PostgreSQL-compatible engine without read-only transactions.
     _read_only_unsupported: bool = False
@@ -297,6 +401,7 @@ class PostgreSQLConnector(BaseConnector[Connection]):
         conn: Connection,
         query: str,
         parameters: dict[str, Any] | None = None,
+        limit: ResultLimit | None = None,
     ) -> QueryResult:
         """Execute a caller's query inside a READ ONLY transaction.
 
@@ -308,7 +413,7 @@ class PostgreSQLConnector(BaseConnector[Connection]):
         dropped and the next query opens a new one.
         """
         if self._read_only_unsupported:
-            return await self.execute(conn, query, parameters)
+            return await self.execute(conn, query, parameters, limit=limit)
 
         transaction = conn.transaction(readonly=True)
         try:
@@ -320,7 +425,7 @@ class PostgreSQLConnector(BaseConnector[Connection]):
                 connection_id=self.connection_id,
                 error=str(e),
             )
-            return await self.execute(conn, query, parameters)
+            return await self.execute(conn, query, parameters, limit=limit)
         except Exception as e:
             raise SQLExecutionError(
                 f"Query execution failed: {e}",
@@ -329,7 +434,7 @@ class PostgreSQLConnector(BaseConnector[Connection]):
             )
 
         try:
-            result = await self.execute(conn, query, parameters)
+            result = await self.execute(conn, query, parameters, limit=limit)
         except Exception:
             try:
                 await asyncio.wait_for(
@@ -342,7 +447,7 @@ class PostgreSQLConnector(BaseConnector[Connection]):
                 raise
             raise
         except BaseException:
-            conn.terminate()
+            await self._drop_cancelled(conn)
             raise
 
         try:

@@ -553,6 +553,7 @@ def register_virtual_object_routes(app: FastAPI, verify_token: Callable) -> None
 
         ctx = context_for(cfg)
         return JSONResponse(content={
+            "truncated": result.truncated,
             "columns": [
                 {"name": c.name, "sql_type": c.sql_type, "shape_source": c.shape_source}
                 for c in obj.columns

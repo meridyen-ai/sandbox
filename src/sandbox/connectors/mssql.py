@@ -6,11 +6,8 @@ Provides async SQL Server connectivity using pymssql wrapped in asyncio executor
 
 from __future__ import annotations
 
-import asyncio
 import os
 import re
-import threading
-from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime
 from datetime import time as dt_time
 from decimal import Decimal
@@ -18,6 +15,7 @@ from typing import Any, AsyncGenerator
 
 from sandbox.connectors.base import BaseConnector, QueryResult
 from sandbox.connectors.host_policy import vet_destination
+from sandbox.connectors.limits import ResultLimit
 from sandbox.connectors.mssql_tds import (
     connect_mssql,
     detect_codepage,
@@ -25,8 +23,9 @@ from sandbox.connectors.mssql_tds import (
     repair_row,
     repair_text,
 )
+from sandbox.connectors.threads import open_connection, retire, run_on
 from sandbox.connectors.tls import normalize_ssl_mode, refuse_unverifiable
-from sandbox.core.exceptions import ConnectionError, SQLExecutionError
+from sandbox.core.exceptions import BusyError, ConnectionError, SQLExecutionError
 from sandbox.core.logging import get_logger
 from sandbox.execution.virtual_objects.models import (
     ExpansionPlan,
@@ -36,10 +35,6 @@ from sandbox.execution.virtual_objects.models import (
 )
 
 logger = get_logger(__name__)
-
-# Fallback pool for work not tied to one physical connection.
-_executor = ThreadPoolExecutor(max_workers=10)
-
 
 def mssql_encryption(
     ssl_mode: str | None,
@@ -62,71 +57,6 @@ def mssql_encryption(
         return None
     refuse_unverifiable(mode, "SQL Server", connection_id=connection_id, db_type=db_type)
     return {"disable": "off", "allow": "request", "prefer": "request", "require": "require"}[mode]
-
-# Every open pymssql connection gets its own single worker thread, keyed by
-# id(conn).
-#
-# FreeTDS aborts the *whole process* — "tds_free_connection: Assertion
-# `conn->in_net_tds == NULL' failed" — when a connection is freed while another
-# thread is inside a net read on it. A shared pool produced exactly that: the
-# schema full-sync route wraps each connection in asyncio.wait_for, and when the
-# deadline fired, every in-flight `async with get_connection()` unwound and
-# submitted conn.close() to *some other* worker thread while the query thread was
-# still reading that same socket. One abort() took the sandbox down for every
-# space (the uvicorn worker died; its parent kept the listening socket, so all
-# later requests hung until the caller's own timeout).
-#
-# Pinning a connection to a single thread makes close() strictly ordered behind
-# whatever is already running on it, so a cancelled query can never free a socket
-# out from under FreeTDS.
-_conn_executors: dict[int, ThreadPoolExecutor] = {}
-_conn_executors_lock = threading.Lock()
-
-
-def _register_executor(conn: Any, ex: ThreadPoolExecutor) -> None:
-    """Pin ``conn`` to ``ex``, retiring any stale mapping for a reused id()."""
-    with _conn_executors_lock:
-        stale = _conn_executors.get(id(conn))
-        _conn_executors[id(conn)] = ex
-    if stale is not None and stale is not ex:
-        stale.shutdown(wait=False)
-
-
-def _executor_for(conn: Any) -> ThreadPoolExecutor:
-    """The thread that owns ``conn``; the shared pool if it isn't pinned."""
-    with _conn_executors_lock:
-        return _conn_executors.get(id(conn), _executor)
-
-
-def _pop_executor(conn: Any) -> ThreadPoolExecutor | None:
-    with _conn_executors_lock:
-        return _conn_executors.pop(id(conn), None)
-
-
-def _retire(conn: Any, ex: ThreadPoolExecutor | None) -> None:
-    """Queue conn.close() on its own thread and let that thread exit after.
-
-    Deliberately fire-and-forget: it must stay safe to call from a coroutine
-    that is already being cancelled, where any `await` would re-raise before the
-    close could be issued. Ordering on the connection's single thread is what
-    guarantees the close lands after the in-flight query rather than during it.
-    """
-    def _close() -> None:
-        try:
-            conn.close()
-        except Exception:
-            pass
-
-    if ex is None:
-        _executor.submit(_close)
-        return
-    try:
-        ex.submit(_close)
-    except RuntimeError:
-        # Executor already shut down — the connection is gone with it.
-        return
-    ex.shutdown(wait=False)
-
 
 class MSSQLConnector(BaseConnector[Any]):
     """
@@ -207,28 +137,19 @@ class MSSQLConnector(BaseConnector[Any]):
                     cause=e,
                 )
 
-        loop = asyncio.get_event_loop()
-
-        # Open on the thread that will own this connection for its whole life,
-        # so no FreeTDS socket is ever touched by two threads (see _conn_executors).
-        ex = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mssql-conn")
-        try:
-            conn = await loop.run_in_executor(ex, _connect)
-        except BaseException:
-            ex.shutdown(wait=False)
-            raise
-
-        _register_executor(conn, ex)
+        # Its own thread, so no FreeTDS socket is ever touched by two
+        # (connectors/threads.py).
+        conn = await open_connection(_connect, "mssql")
 
         try:
             # FreeTDS decodes every varchar with the server's default code page, so
             # a database on a different one (e.g. Turkish_CI_AS under a CP1252
             # server) needs its rows re-decoded. Resolved once per connection.
-            self._codepage = await loop.run_in_executor(ex, detect_codepage, conn)
+            self._codepage = await run_on(conn, detect_codepage, conn)
         except BaseException:
             # Includes CancelledError: nobody will receive this connection, so
             # retire it here rather than leak the socket and its thread.
-            _retire(conn, _pop_executor(conn))
+            retire(conn)
             raise
 
         self._logger.info(
@@ -250,15 +171,17 @@ class MSSQLConnector(BaseConnector[Any]):
         raises CancelledError before the close is even issued — which is how
         connections used to be abandoned mid-query and freed by the wrong thread.
         """
-        _retire(conn, _pop_executor(conn))
+        retire(conn)
 
     async def execute(
         self,
         conn: Any,
         query: str,
         parameters: dict[str, Any] | None = None,
+        limit: ResultLimit | None = None,
     ) -> QueryResult:
         """Execute a query and return results."""
+        limit = limit or ResultLimit()
 
         def _execute() -> QueryResult:
             try:
@@ -268,7 +191,9 @@ class MSSQLConnector(BaseConnector[Any]):
                     cursor.execute(query_converted, args)
                 else:
                     cursor.execute(query)
-                return self._read_result(cursor)
+                return self._read_result(cursor, limit)
+            except BusyError:
+                raise
             except Exception as e:
                 raise SQLExecutionError(
                     f"Query execution failed: {e}",
@@ -276,8 +201,7 @@ class MSSQLConnector(BaseConnector[Any]):
                     cause=e,
                 )
 
-        loop = asyncio.get_event_loop()
-        return await loop.run_in_executor(_executor_for(conn), _execute)
+        return await run_on(conn, _execute)
 
     def _repair(self, rows: list[Any]) -> list[tuple[Any, ...]]:
         codepage = self._codepage
@@ -285,12 +209,16 @@ class MSSQLConnector(BaseConnector[Any]):
             return [repair_row(tuple(r), codepage) for r in rows]
         return [tuple(r) for r in rows]
 
-    def _read_result(self, cursor: Any) -> QueryResult:
+    def _read_result(self, cursor: Any, limit: ResultLimit) -> QueryResult:
         """Rows of the current result set, code-page repaired."""
         if cursor.description:
             columns = [desc[0] for desc in cursor.description]
             column_types = [_pymssql_type_name(desc[1]) for desc in cursor.description]
-            rows = self._repair(cursor.fetchall() or [])
+            while True:
+                batch = cursor.fetchmany(limit.batch_size)
+                if not batch or not limit.add(self._repair(batch)):
+                    break
+            rows = limit.rows
             if needs_repair(self._codepage):
                 columns = [repair_text(c, self._codepage) for c in columns]
         else:
@@ -301,6 +229,7 @@ class MSSQLConnector(BaseConnector[Any]):
             rows=rows,
             row_count=len(rows),
             affected_rows=cursor.rowcount if cursor.rowcount >= 0 else 0,
+            truncated=limit.truncated,
         )
 
     # ------------------------------------------------------------------
@@ -312,6 +241,7 @@ class MSSQLConnector(BaseConnector[Any]):
         conn: Any,
         plan: ExpansionPlan,
         parameters: dict[str, Any] | None = None,
+        limit: ResultLimit | None = None,
     ) -> QueryResult:
         """Fill a session temp table per procedure, then run the query.
 
@@ -325,7 +255,8 @@ class MSSQLConnector(BaseConnector[Any]):
         this works for a login that may only SELECT and EXECUTE.
         """
         if not plan.steps:
-            return await self.execute(conn, plan.sql, parameters)
+            return await self.execute(conn, plan.sql, parameters, limit=limit)
+        limit = limit or ResultLimit()
 
         def _run() -> QueryResult:
             cursor = conn.cursor()
@@ -362,7 +293,9 @@ class MSSQLConnector(BaseConnector[Any]):
                     cursor.execute(query_converted, args)
                 else:
                     cursor.execute(plan.sql)
-                return self._read_result(cursor)
+                return self._read_result(cursor, limit)
+            except BusyError:
+                raise
             except Exception as e:
                 raise SQLExecutionError(
                     f"Query execution failed: {e}", query=plan.sql, cause=e
@@ -374,8 +307,7 @@ class MSSQLConnector(BaseConnector[Any]):
                     except Exception:
                         pass
 
-        loop = asyncio.get_event_loop()
-        return await loop.run_in_executor(_executor_for(conn), _run)
+        return await run_on(conn, _run)
 
     def _fill_client_side(self, cursor: Any, step: MaterializeStep, temp: str) -> None:
         rows = self._fetch_procedure_rows(
@@ -456,8 +388,7 @@ class MSSQLConnector(BaseConnector[Any]):
             except Exception as e:
                 raise SQLExecutionError(f"Procedure execution failed: {e}", cause=e)
 
-        loop = asyncio.get_event_loop()
-        return await loop.run_in_executor(_executor_for(conn), _run)
+        return await run_on(conn, _run)
 
     async def probe_insert_exec(
         self, conn: Any, obj: VirtualObject, params: list[tuple[str, Any]]
@@ -487,8 +418,7 @@ class MSSQLConnector(BaseConnector[Any]):
                 except Exception:
                     pass
 
-        loop = asyncio.get_event_loop()
-        return await loop.run_in_executor(_executor_for(conn), _run)
+        return await run_on(conn, _run)
 
     async def describe_sql(self, conn: Any, sql: str) -> list[dict[str, Any]] | None:
         def _run() -> list[dict[str, Any]] | None:
@@ -503,9 +433,8 @@ class MSSQLConnector(BaseConnector[Any]):
             )
             return _described(cursor.fetchall())
 
-        loop = asyncio.get_event_loop()
         try:
-            return await loop.run_in_executor(_executor_for(conn), _run)
+            return await run_on(conn, _run)
         except Exception:
             return None
 
@@ -530,9 +459,8 @@ class MSSQLConnector(BaseConnector[Any]):
             )
             return _described(cursor.fetchall())
 
-        loop = asyncio.get_event_loop()
         try:
-            return await loop.run_in_executor(_executor_for(conn), _run)
+            return await run_on(conn, _run)
         except Exception:
             return None
 
@@ -582,8 +510,7 @@ class MSSQLConnector(BaseConnector[Any]):
                     })
             return list(routines.values())[:ROUTINE_LIST_LIMIT]
 
-        loop = asyncio.get_event_loop()
-        return await loop.run_in_executor(_executor_for(conn), _run)
+        return await run_on(conn, _run)
 
     async def execute_streaming(
         self,
@@ -610,11 +537,10 @@ class MSSQLConnector(BaseConnector[Any]):
                 cursor.execute(q)
             return cursor
 
-        loop = asyncio.get_event_loop()
         try:
-            cursor = await loop.run_in_executor(_executor_for(conn), _prepare, query, parameters)
+            cursor = await run_on(conn, _prepare, query, parameters)
             while True:
-                batch = await loop.run_in_executor(_executor_for(conn), _fetch_batch, cursor)
+                batch = await run_on(conn, _fetch_batch, cursor)
                 if not batch:
                     break
                 yield batch
@@ -643,8 +569,7 @@ class MSSQLConnector(BaseConnector[Any]):
             )
             return [row[0] for row in cursor.fetchall()]
 
-        loop = asyncio.get_event_loop()
-        return await loop.run_in_executor(_executor_for(conn), _get_tables)
+        return await run_on(conn, _get_tables)
 
     async def get_table_entries(
         self, conn: Any, schema: str | None = None
@@ -672,8 +597,7 @@ class MSSQLConnector(BaseConnector[Any]):
                 for row in cursor.fetchall()
             ]
 
-        loop = asyncio.get_event_loop()
-        return await loop.run_in_executor(_executor_for(conn), _get_entries)
+        return await run_on(conn, _get_entries)
 
     async def get_columns(
         self, conn: Any, table: str, schema: str | None = None
@@ -725,8 +649,7 @@ class MSSQLConnector(BaseConnector[Any]):
                 for row in cursor.fetchall()
             ]
 
-        loop = asyncio.get_event_loop()
-        return await loop.run_in_executor(_executor_for(conn), _get_columns)
+        return await run_on(conn, _get_columns)
 
     async def get_all_columns(
         self, conn: Any, schema: str | None = None
@@ -846,8 +769,7 @@ class MSSQLConnector(BaseConnector[Any]):
                 })
             return tables
 
-        loop = asyncio.get_event_loop()
-        return await loop.run_in_executor(_executor_for(conn), _get_all_columns)
+        return await run_on(conn, _get_all_columns)
 
     async def test_connection(self, conn: Any) -> bool:
         """Test if connection is valid."""
@@ -860,8 +782,7 @@ class MSSQLConnector(BaseConnector[Any]):
             except Exception:
                 return False
 
-        loop = asyncio.get_event_loop()
-        return await loop.run_in_executor(_executor_for(conn), _test)
+        return await run_on(conn, _test)
 
 
 # SQL Server errors meaning "this procedure cannot run inside INSERT…EXEC":

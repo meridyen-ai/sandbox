@@ -38,7 +38,9 @@ from sandbox.core.exceptions import (
     AuthenticationError,
     AuthorizationError,
     ValidationError,
+    BusyError,
 )
+from sandbox.core.env import env_int
 from sandbox.core.logging import get_logger, bind_context, clear_context, setup_logging
 from sandbox.execution.base import ExecutionContext
 from sandbox.execution.sql_executor import SQLExecutor
@@ -52,8 +54,10 @@ from sandbox.services.schema_sql import (
     virtual_columns,
 )
 from sandbox.execution.python_executor import PythonExecutor
+from sandbox.services.disconnect import while_connected
 from sandbox.services.document_cleanup import remove_stored_files, vector_tables_for
 from sandbox.services.legacy_documents import claim_legacy_knowledge_bases, link_legacy_files
+from sandbox.services.media import convert_document, playable_video
 from sandbox.services.text_files import download_media_type as text_download_media_type
 from sandbox.services.text_files import is_text_file, viewer_text
 from sandbox.visualization.generator import VisualizationGenerator, ChartType
@@ -1026,10 +1030,15 @@ def create_rest_app() -> FastAPI:
             status_code = status.HTTP_401_UNAUTHORIZED
         elif isinstance(exc, AuthorizationError):
             status_code = status.HTTP_403_FORBIDDEN
+        headers = None
+        if isinstance(exc, BusyError):
+            status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+            headers = {"Retry-After": str(exc.retry_after)}
 
         return JSONResponse(
             status_code=status_code,
             content=exc.to_dict(),
+            headers=headers,
         )
 
     # Routes
@@ -1312,11 +1321,13 @@ def register_routes(app: FastAPI) -> None:
     @app.post("/api/v1/execute/sql", tags=["Execution"])
     async def execute_sql(
         request: SQLExecutionRequest,
+        http_request: Request,
         token_data: dict = Depends(verify_sandbox_token),
     ) -> JSONResponse:
         """Execute SQL query."""
         request_id = request.context.request_id or str(uuid.uuid4())
         bind_context(request_id=request_id)
+        result = None
 
         try:
             # Build execution context
@@ -1335,11 +1346,11 @@ def register_routes(app: FastAPI) -> None:
                 raise ValidationError("; ".join(errors))
 
             # Execute
-            result = await app.state.sql_executor.execute(
+            result = await while_connected(http_request, app.state.sql_executor.execute(
                 exec_context,
                 query=request.query,
                 parameters=request.parameters,
-            )
+            ))
 
             return JSONResponse(
                 content={
@@ -1353,6 +1364,7 @@ def register_routes(app: FastAPI) -> None:
                         "rows": [_make_json_safe(row, request.context.binary_format) for row in result.rows],
                         "row_count": result.row_count,
                         "total_rows_available": result.total_rows_available,
+                        "truncated": result.total_rows_available is not None,
                     },
                     "metrics": result.metrics.to_dict(),
                 }
@@ -1364,11 +1376,14 @@ def register_routes(app: FastAPI) -> None:
             logger.error("execute_sql_error", request_id=request_id, error=str(e))
             raise HTTPException(status_code=500, detail=str(e))
         finally:
+            if result is not None:
+                result.release()
             clear_context()
 
     @app.post("/api/v1/execute/python", tags=["Execution"])
     async def execute_python(
         request: PythonExecutionRequest,
+        http_request: Request,
         token_data: dict = Depends(verify_sandbox_token),
     ) -> JSONResponse:
         """Execute Python code."""
@@ -1398,11 +1413,11 @@ def register_routes(app: FastAPI) -> None:
                 input_data["variables"] = request.variables
 
             # Execute
-            result = await app.state.python_executor.execute(
+            result = await while_connected(http_request, app.state.python_executor.execute(
                 exec_context,
                 code=request.code,
                 input_data=input_data,
-            )
+            ))
 
             return JSONResponse(
                 content={
@@ -2202,7 +2217,6 @@ def register_routes(app: FastAPI) -> None:
         Used by the frontend to let users select which sheets to import.
         """
         import os
-        import pandas as pd
 
         if not file.filename:
             raise HTTPException(status_code=400, detail="No file provided")
@@ -2217,7 +2231,15 @@ def register_routes(app: FastAPI) -> None:
             content = await file.read()
             with open(temp_path, "wb") as f:
                 f.write(content)
+            return await _load_off_loop(_preview_sheets, temp_path, file_ext)
+        finally:
+            if os.path.exists(temp_path):
+                os.remove(temp_path)
 
+    def _preview_sheets(temp_path: str, file_ext: str) -> JSONResponse:
+        import pandas as pd
+
+        try:
             engine = "openpyxl" if file_ext == ".xlsx" else ("pyxlsb" if file_ext == ".xlsb" else "xlrd")
             excel_file = pd.ExcelFile(temp_path, engine=engine)
             sheets = []
@@ -2232,9 +2254,6 @@ def register_routes(app: FastAPI) -> None:
             return JSONResponse(content={"sheets": sheets})
         except Exception as e:
             raise HTTPException(status_code=400, detail=f"Failed to read Excel file: {str(e)}")
-        finally:
-            if os.path.exists(temp_path):
-                os.remove(temp_path)
 
     # ==========================================================================
     # Google Sheets Upload (loads sheet data into sandbox PostgreSQL)
@@ -2245,6 +2264,9 @@ def register_routes(app: FastAPI) -> None:
         body: GoogleSheetUploadRequest,
         token_data: dict = Depends(verify_sandbox_token),
     ) -> JSONResponse:
+        return await _load_off_loop(_upload_google_sheet, body)
+
+    def _upload_google_sheet(body: GoogleSheetUploadRequest) -> JSONResponse:
         """
         Fetch data from a Google Sheet and load it into sandbox PostgreSQL.
         Works like CSV upload — data becomes a table queryable via standard SQL.
@@ -2289,6 +2311,8 @@ def register_routes(app: FastAPI) -> None:
             ]
             credentials = Credentials.from_service_account_info(credentials_info, scopes=scopes)
             client = gspread.authorize(credentials)
+            google_timeout = env_int("SANDBOX_GSHEET_TIMEOUT_SECONDS", 60)
+            client.set_timeout(google_timeout)
         except Exception as e:
             raise HTTPException(status_code=400, detail=f"Failed to authenticate with Google: {e}")
 
@@ -2320,7 +2344,7 @@ def register_routes(app: FastAPI) -> None:
 
                 session = client.http_client.session
                 download_url = f"https://www.googleapis.com/drive/v3/files/{body.spreadsheet_id}?alt=media"
-                resp = session.get(download_url)
+                resp = session.get(download_url, timeout=google_timeout, stream=True)
                 if resp.status_code == 403:
                     sa_email = credentials_info.get("client_email", "the service account")
                     # Parse error details from Google API response
@@ -2346,7 +2370,7 @@ def register_routes(app: FastAPI) -> None:
 
                 # Get file name to determine format
                 meta_url = f"https://www.googleapis.com/drive/v3/files/{body.spreadsheet_id}?fields=name,mimeType"
-                meta_resp = session.get(meta_url)
+                meta_resp = session.get(meta_url, timeout=google_timeout)
                 file_name = "download"
                 mime = ""
                 if meta_resp.status_code == 200:
@@ -2367,7 +2391,8 @@ def register_routes(app: FastAPI) -> None:
                 temp_path = str(FILE_UPLOAD_DIR / f"_gsheet_{uuid.uuid4().hex[:8]}{ext}")
                 try:
                     with open(temp_path, "wb") as f:
-                        f.write(resp.content)
+                        for chunk in resp.iter_content(chunk_size=1024 * 1024):
+                            f.write(chunk)
 
                     if ext in (".xlsx", ".xls"):
                         # Reuse existing Excel loader
@@ -3195,6 +3220,7 @@ def register_routes(app: FastAPI) -> None:
                 result = await vo_run(connector, conn, conn_config, query)
 
                 return JSONResponse(content={
+                    "truncated": result.truncated,
                     "columns": result.columns,
                     "rows": [
                         {col: _make_json_safe(val) for col, val in zip(result.columns, row)}
@@ -3666,7 +3692,15 @@ def register_routes(app: FastAPI) -> None:
             except Exception:
                 pass
 
+            conn.execute(sql_text(
+                "ALTER TABLE document_kb_documents ADD COLUMN IF NOT EXISTS file_id varchar(500)"
+            ))
+            conn.execute(sql_text(
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_dkbd_kb_file "
+                "ON document_kb_documents (knowledge_base_id, file_id) WHERE file_id IS NOT NULL"
+            ))
             conn.commit()
+        app.state.document_tables_ready = True
         logger.info("document_kb_tables_ensured")
 
     # Initialize tables on startup
@@ -4315,62 +4349,57 @@ def register_routes(app: FastAPI) -> None:
         except ValueError:
             storage_rel = str(file_path)
 
+        # The tables are made at startup; again only if that failed.
+        if not getattr(app.state, "document_tables_ready", False):
+            await asyncio.to_thread(_ensure_doc_kb_tables)
         engine = _get_doc_db_engine()
-        # Ensure file_id column + unique index exist (idempotent migration)
-        with engine.connect() as conn:
-            conn.execute(sql_text(
-                "ALTER TABLE document_kb_documents ADD COLUMN IF NOT EXISTS file_id varchar(500)"
-            ))
-            conn.execute(sql_text(
-                "CREATE UNIQUE INDEX IF NOT EXISTS uq_dkbd_kb_file "
-                "ON document_kb_documents (knowledge_base_id, file_id) WHERE file_id IS NOT NULL"
-            ))
-            conn.commit()
 
         # UPSERT keyed by (kb_id, file_id) — reindexing the same file updates the
         # existing row instead of creating duplicates (fixes the "124 rows for 21 files" bug).
-        with engine.connect() as conn:
-            conn.execute(
-                sql_text("""
-                    INSERT INTO document_kb_documents
-                        (knowledge_base_id, filename, file_type, file_size,
-                         storage_path, source_path, source_type, file_id,
-                         status, progress, error_message, chunk_count)
-                    VALUES (:kb_id, :fname, :ftype, :fsize,
-                            :spath_disk, :spath, :stype, :fid,
-                            'processing', 0, NULL, 0)
-                    ON CONFLICT (knowledge_base_id, file_id) WHERE file_id IS NOT NULL
-                    DO UPDATE SET
-                        filename = EXCLUDED.filename,
-                        file_type = EXCLUDED.file_type,
-                        file_size = EXCLUDED.file_size,
-                        storage_path = EXCLUDED.storage_path,
-                        source_path = EXCLUDED.source_path,
-                        source_type = EXCLUDED.source_type,
-                        status = 'processing',
-                        progress = 0,
-                        error_message = NULL,
-                        chunk_count = 0,
-                        updated_at = NOW()
-                """),
-                {"kb_id": kb_id, "fname": filename, "ftype": file_type, "fsize": file_size,
-                 "spath_disk": storage_rel, "spath": source_path or None,
-                 "stype": source_type or None, "fid": file_id},
-            )
-            conn.commit()
-            row = conn.execute(
-                sql_text(
-                    "SELECT id FROM document_kb_documents "
-                    "WHERE knowledge_base_id = :kb_id AND file_id = :fid"
-                ),
-                {"kb_id": kb_id, "fid": file_id},
-            ).fetchone()
-            doc_id = row[0]
+        def _register() -> int:
+            with engine.connect() as conn:
+                conn.execute(
+                    sql_text("""
+                        INSERT INTO document_kb_documents
+                            (knowledge_base_id, filename, file_type, file_size,
+                             storage_path, source_path, source_type, file_id,
+                             status, progress, error_message, chunk_count)
+                        VALUES (:kb_id, :fname, :ftype, :fsize,
+                                :spath_disk, :spath, :stype, :fid,
+                                'processing', 0, NULL, 0)
+                        ON CONFLICT (knowledge_base_id, file_id) WHERE file_id IS NOT NULL
+                        DO UPDATE SET
+                            filename = EXCLUDED.filename,
+                            file_type = EXCLUDED.file_type,
+                            file_size = EXCLUDED.file_size,
+                            storage_path = EXCLUDED.storage_path,
+                            source_path = EXCLUDED.source_path,
+                            source_type = EXCLUDED.source_type,
+                            status = 'processing',
+                            progress = 0,
+                            error_message = NULL,
+                            chunk_count = 0,
+                            updated_at = NOW()
+                    """),
+                    {"kb_id": kb_id, "fname": filename, "ftype": file_type, "fsize": file_size,
+                     "spath_disk": storage_rel, "spath": source_path or None,
+                     "stype": source_type or None, "fid": file_id},
+                )
+                conn.commit()
+                row = conn.execute(
+                    sql_text(
+                        "SELECT id FROM document_kb_documents "
+                        "WHERE knowledge_base_id = :kb_id AND file_id = :fid"
+                    ),
+                    {"kb_id": kb_id, "fid": file_id},
+                ).fetchone()
+                return row[0]
+
+        doc_id = await asyncio.to_thread(_register)
 
         # Run the pipeline synchronously in a thread pool so the HTTP request
         # waits for actual completion. This way the backend knows when indexing
         # is truly done and can mark the document as ready with accurate chunk counts.
-        import asyncio
         try:
             await asyncio.to_thread(
                 _run_unstructured_pipeline,
@@ -5857,75 +5886,6 @@ def register_routes(app: FastAPI) -> None:
 
         return {"file_id": file_id, "filename": filename, "extracted_markdown": md, "extracted_text": plain}
 
-    # Cache of transcoded videos so repeat views are instant
-    _transcoded_video_cache: dict = {}
-
-    def _get_video_codec(file_path: str) -> tuple:
-        """Return (video_codec, audio_codec) using ffprobe. Empty strings on failure."""
-        import subprocess
-        try:
-            result = subprocess.run(
-                ["ffprobe", "-v", "error", "-select_streams", "v:0",
-                 "-show_entries", "stream=codec_name",
-                 "-of", "default=nokey=1:noprint_wrappers=1", str(file_path)],
-                capture_output=True, text=True, timeout=10,
-            )
-            vcodec = result.stdout.strip()
-            result = subprocess.run(
-                ["ffprobe", "-v", "error", "-select_streams", "a:0",
-                 "-show_entries", "stream=codec_name",
-                 "-of", "default=nokey=1:noprint_wrappers=1", str(file_path)],
-                capture_output=True, text=True, timeout=10,
-            )
-            acodec = result.stdout.strip()
-            return vcodec, acodec
-        except Exception:
-            return "", ""
-
-    def _transcode_video_to_h264(source_path: str) -> Path:
-        """
-        Transcode a video to H.264 + AAC for browser compatibility.
-        Results are cached so repeat requests don't re-transcode.
-        """
-        import hashlib
-        import subprocess
-        src = Path(source_path)
-        # Cache key based on source file path + mtime
-        mtime = src.stat().st_mtime
-        cache_key = hashlib.md5(f"{src}:{mtime}".encode()).hexdigest()
-        if cache_key in _transcoded_video_cache:
-            cached = _transcoded_video_cache[cache_key]
-            if Path(cached).exists():
-                return Path(cached)
-
-        cache_dir = Path("/tmp/sandbox_video_cache")
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        out_path = cache_dir / f"{cache_key}.mp4"
-
-        logger.info("transcoding_video", source=str(src), target=str(out_path))
-        try:
-            # -c:v libx264: H.264 video (universal browser support)
-            # -c:a aac: AAC audio (universal)
-            # -preset ultrafast: fastest encode, slightly larger file
-            # -movflags +faststart: put metadata at start for streaming
-            # -y: overwrite output
-            subprocess.run(
-                ["ffmpeg", "-i", str(src),
-                 "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23",
-                 "-c:a", "aac", "-b:a", "128k",
-                 "-movflags", "+faststart",
-                 "-y", str(out_path)],
-                capture_output=True, check=True, timeout=600,
-            )
-            _transcoded_video_cache[cache_key] = str(out_path)
-            return out_path
-        except subprocess.TimeoutExpired:
-            logger.error("video_transcode_timeout", source=str(src))
-            return src
-        except subprocess.CalledProcessError as e:
-            logger.error("video_transcode_failed", error=str(e.stderr[:500]) if e.stderr else "unknown")
-            return src
-
     # A text file the viewer gets re-encoded as UTF-8 (larger ones are sent as stored).
     _VIEWER_TEXT_MAX_BYTES = 50 * 1024 * 1024
 
@@ -5969,82 +5929,85 @@ def register_routes(app: FastAPI) -> None:
                 media_type = text_download_media_type(fh.read(8192), ext)
         return FileResponse(path=str(file_path), media_type=media_type)
 
-    def _serve_file_with_viewer_conversion(file_path, original_filename: str = ""):
+    async def _serve_file_with_viewer_conversion(file_path, original_filename: str = ""):
         """
         Serve a file, converting DOCX/XLSX to browser-viewable HTML.
         For videos, transcode to H.264 if the codec isn't browser-compatible.
+        The work runs off the event loop (services/media.py).
         """
         ext = file_path.suffix.lower() if hasattr(file_path, 'suffix') else Path(file_path).suffix.lower()
 
-        # Video: transcode to H.264 if needed
         if ext in (".mp4", ".mkv", ".avi", ".mov", ".webm"):
-            vcodec, acodec = _get_video_codec(str(file_path))
-            # H.264 and VP8/VP9 are browser-safe; others need transcoding
-            browser_safe_video = vcodec in ("h264", "vp8", "vp9", "av1")
-            browser_safe_audio = acodec in ("aac", "mp3", "opus", "vorbis", "")
-            if not (browser_safe_video and browser_safe_audio):
-                logger.info("video_needs_transcoding", vcodec=vcodec, acodec=acodec)
-                file_path = _transcode_video_to_h264(str(file_path))
-                ext = ".mp4"
+            file_path = await playable_video(Path(file_path))
+            ext = file_path.suffix.lower()
 
-        # DOCX → HTML conversion (browsers can't render .docx inline)
         if ext == ".docx":
-            try:
-                import docx as _docx
-                doc = _docx.Document(str(file_path))
-                paragraphs = []
-                for para in doc.paragraphs:
-                    text = para.text.strip()
-                    if not text:
-                        paragraphs.append("<br>")
-                        continue
-                    # Map Word heading styles to HTML
-                    style = (para.style.name or "").lower() if para.style else ""
-                    if "heading 1" in style:
-                        paragraphs.append(f"<h1>{text}</h1>")
-                    elif "heading 2" in style:
-                        paragraphs.append(f"<h2>{text}</h2>")
-                    elif "heading 3" in style:
-                        paragraphs.append(f"<h3>{text}</h3>")
-                    elif "title" in style:
-                        paragraphs.append(f"<h1 class='title'>{text}</h1>")
-                    else:
-                        paragraphs.append(f"<p>{text}</p>")
+            response = await convert_document(_docx_response, file_path, original_filename)
+            if response is not None:
+                return response
 
-                # Extract tables too
-                for table in doc.tables:
-                    rows_html = []
-                    for row in table.rows:
-                        cells = "".join(f"<td>{cell.text.strip()}</td>" for cell in row.cells)
-                        rows_html.append(f"<tr>{cells}</tr>")
-                    if rows_html:
-                        paragraphs.append(f"<table>{''.join(rows_html)}</table>")
+        return await asyncio.to_thread(_serve_viewer_bytes, file_path, ext)
 
-                html = (
-                    "<!DOCTYPE html><html><head>"
-                    '<meta charset="utf-8">'
-                    f'<title>{original_filename or file_path.name}</title>'
-                    "<style>"
-                    "body{font-family:system-ui,-apple-system,sans-serif;max-width:900px;margin:40px auto;padding:0 24px;line-height:1.7;color:#1e293b;background:#fff}"
-                    "@media(prefers-color-scheme:dark){body{color:#e2e8f0;background:#1a1a2e}}"
-                    "h1,h2,h3{color:inherit;margin-top:1.5em;margin-bottom:0.5em}"
-                    "h1.title{font-size:2em;text-align:center;margin-top:0.5em}"
-                    "p{margin:0.8em 0;text-align:justify}"
-                    "table{border-collapse:collapse;margin:1em 0;width:100%}"
-                    "td,th{border:1px solid #cbd5e1;padding:8px 12px;text-align:left}"
-                    "@media(prefers-color-scheme:dark){td,th{border-color:#475569}}"
-                    "</style></head><body>"
-                    + "\n".join(paragraphs) + "</body></html>"
-                )
-                return Response(
-                    content=html,
-                    media_type="text/html; charset=utf-8",
-                    headers={"Content-Disposition": "inline"},
-                )
-            except Exception as e:
-                logger.warning("docx_conversion_failed", error=str(e))
-                # Fall through to raw download
+    def _docx_response(file_path, original_filename: str):
+        """A Word file as an HTML page; None when it cannot be read."""
+        # DOCX → HTML conversion (browsers can't render .docx inline)
+        try:
+            import docx as _docx
+            doc = _docx.Document(str(file_path))
+            paragraphs = []
+            for para in doc.paragraphs:
+                text = para.text.strip()
+                if not text:
+                    paragraphs.append("<br>")
+                    continue
+                # Map Word heading styles to HTML
+                style = (para.style.name or "").lower() if para.style else ""
+                if "heading 1" in style:
+                    paragraphs.append(f"<h1>{text}</h1>")
+                elif "heading 2" in style:
+                    paragraphs.append(f"<h2>{text}</h2>")
+                elif "heading 3" in style:
+                    paragraphs.append(f"<h3>{text}</h3>")
+                elif "title" in style:
+                    paragraphs.append(f"<h1 class='title'>{text}</h1>")
+                else:
+                    paragraphs.append(f"<p>{text}</p>")
 
+            # Extract tables too
+            for table in doc.tables:
+                rows_html = []
+                for row in table.rows:
+                    cells = "".join(f"<td>{cell.text.strip()}</td>" for cell in row.cells)
+                    rows_html.append(f"<tr>{cells}</tr>")
+                if rows_html:
+                    paragraphs.append(f"<table>{''.join(rows_html)}</table>")
+
+            html = (
+                "<!DOCTYPE html><html><head>"
+                '<meta charset="utf-8">'
+                f'<title>{original_filename or file_path.name}</title>'
+                "<style>"
+                "body{font-family:system-ui,-apple-system,sans-serif;max-width:900px;margin:40px auto;padding:0 24px;line-height:1.7;color:#1e293b;background:#fff}"
+                "@media(prefers-color-scheme:dark){body{color:#e2e8f0;background:#1a1a2e}}"
+                "h1,h2,h3{color:inherit;margin-top:1.5em;margin-bottom:0.5em}"
+                "h1.title{font-size:2em;text-align:center;margin-top:0.5em}"
+                "p{margin:0.8em 0;text-align:justify}"
+                "table{border-collapse:collapse;margin:1em 0;width:100%}"
+                "td,th{border:1px solid #cbd5e1;padding:8px 12px;text-align:left}"
+                "@media(prefers-color-scheme:dark){td,th{border-color:#475569}}"
+                "</style></head><body>"
+                + "\n".join(paragraphs) + "</body></html>"
+            )
+            return Response(
+                content=html,
+                media_type="text/html; charset=utf-8",
+                headers={"Content-Disposition": "inline"},
+            )
+        except Exception as e:
+            logger.warning("docx_conversion_failed", error=str(e))
+            return None  # the raw download
+
+    def _serve_viewer_bytes(file_path, ext: str):
         # Text: whatever encoding it was stored in (a SQL Server nvarchar
         # column gives UTF-16), the viewer gets UTF-8 labelled as UTF-8.
         if is_text_file(ext) and Path(file_path).stat().st_size <= _VIEWER_TEXT_MAX_BYTES:
@@ -6106,7 +6069,7 @@ def register_routes(app: FastAPI) -> None:
                 best_match = p
 
         if best_match:
-            return _serve_original_file(best_match) if raw else _serve_file_with_viewer_conversion(best_match)
+            return _serve_original_file(best_match) if raw else await _serve_file_with_viewer_conversion(best_match)
 
         # Fall back to DB storage_path lookup (for files stored via storage_path column)
         from sqlalchemy import text as sql_text
@@ -6121,7 +6084,7 @@ def register_routes(app: FastAPI) -> None:
                 if stored_file.is_relative_to(_DOCUMENTS_DIR / space) and stored_file.is_file():
                     if raw:
                         return _serve_original_file(stored_file)
-                    return _serve_file_with_viewer_conversion(stored_file, original_filename=result[1])
+                    return await _serve_file_with_viewer_conversion(stored_file, original_filename=result[1])
 
         raise HTTPException(status_code=404, detail="File not found")
 
@@ -6137,8 +6100,6 @@ def register_routes(app: FastAPI) -> None:
         Much faster than client-side parsing for large files.
         Returns: {"sheets": [{"name": "Sheet1", "headers": [...], "rows": [[...], ...]}, ...]}
         """
-        import pandas as pd
-
         # Only the caller's space is searched: a file of another space is not found.
         file_path = None
         for p in _stored_documents(file_id, _document_space(space_id)):
@@ -6149,6 +6110,11 @@ def register_routes(app: FastAPI) -> None:
 
         if not file_path:
             raise HTTPException(status_code=404, detail="Spreadsheet file not found")
+
+        return await _load_off_loop(_read_sheets, file_path)
+
+    def _read_sheets(file_path: Path) -> dict:
+        import pandas as pd
 
         ext = file_path.suffix.lower()
         MAX_ROWS_PER_SHEET = 500  # Limit for viewer preview

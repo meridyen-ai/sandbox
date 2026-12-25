@@ -29,7 +29,7 @@ class _BigQueryCursor(SimpleCursor):
             timeout=session.query_timeout
         )
         columns = [(field.name, field.field_type) for field in result.schema]
-        return columns, [tuple(row.values()) for row in result]
+        return columns, (tuple(row.values()) for row in result)
 
 
 class _BigQuerySession:

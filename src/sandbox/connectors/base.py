@@ -7,13 +7,16 @@ Abstract base class for all database connectors with connection pooling.
 from __future__ import annotations
 
 import asyncio
+import time
 from abc import ABC, abstractmethod
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, AsyncGenerator, AsyncIterator, Generic, TypeVar
 
+from sandbox.connectors.limits import ResultLimit
 from sandbox.core.config import DatabaseConnectionConfig
-from sandbox.core.exceptions import ConnectionError, SQLExecutionError
+from sandbox.core.exceptions import BusyError, ConnectionError, SQLExecutionError
+from sandbox.core.line import Line, LineFull
 from sandbox.core.logging import get_logger
 
 if TYPE_CHECKING:
@@ -22,6 +25,9 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 
 T = TypeVar("T")  # Connection type
+
+# How many idle timeouts pass before a source's last connection is closed too.
+_LONG_IDLE = 6
 
 
 @dataclass
@@ -34,6 +40,8 @@ class QueryResult:
     affected_rows: int = 0
     # Stored procedures only: how many result sets the call produced in total.
     result_set_count: int = 1
+    # Reading stopped at a row or byte bound; there was more.
+    truncated: bool = False
 
 
 class BaseConnector(ABC, Generic[T]):
@@ -75,8 +83,10 @@ class BaseConnector(ABC, Generic[T]):
         conn: T,
         query: str,
         parameters: dict[str, Any] | None = None,
+        limit: ResultLimit | None = None,
     ) -> QueryResult:
-        """Execute a query and return results."""
+        """Execute a query and return results, read no further than ``limit``
+        (the configured row limit and byte budget when none is given)."""
         pass
 
     async def execute_read_only(
@@ -84,6 +94,7 @@ class BaseConnector(ABC, Generic[T]):
         conn: T,
         query: str,
         parameters: dict[str, Any] | None = None,
+        limit: ResultLimit | None = None,
     ) -> QueryResult:
         """Execute a caller's query that must not change anything.
 
@@ -91,7 +102,7 @@ class BaseConnector(ABC, Generic[T]):
         ONLY transaction) override this. Everywhere else the query runs as
         ``execute`` runs it, and the SQL validator is the only guard.
         """
-        return await self.execute(conn, query, parameters)
+        return await self.execute(conn, query, parameters, limit=limit)
 
     @abstractmethod
     async def execute_streaming(
@@ -148,6 +159,7 @@ class BaseConnector(ABC, Generic[T]):
         conn: T,
         plan: "ExpansionPlan",
         parameters: dict[str, Any] | None = None,
+        limit: ResultLimit | None = None,
     ) -> QueryResult:
         """Run an expanded query.
 
@@ -160,7 +172,7 @@ class BaseConnector(ABC, Generic[T]):
                 f"{self.db_type} cannot materialize stored procedures",
                 query=plan.sql,
             )
-        return await self.execute(conn, plan.sql, parameters)
+        return await self.execute(conn, plan.sql, parameters, limit=limit)
 
     async def describe_sql(self, conn: T, sql: str) -> list[dict[str, Any]] | None:
         """Exact result columns of ``sql`` without running it.
@@ -231,12 +243,13 @@ class BaseConnector(ABC, Generic[T]):
 @dataclass
 class ConnectionPool(Generic[T]):
     """
-    Async connection pool with automatic scaling.
+    Connections to one source, at most ``max_size`` at once.
 
-    Features:
-    - Lazy connection creation
-    - Connection validation
-    - Automatic cleanup of stale connections
+    A connection serves one caller at a time. It is made when first needed,
+    checked before it is used again, and dropped when the work on it was
+    cancelled, timed out or asked for it (``discard``). A source that refuses
+    another connection is made to share the ones already open. A caller that
+    would have to wait behind ``max_waiting`` others is told "busy" at once.
     """
 
     connector: BaseConnector[T]
@@ -245,93 +258,158 @@ class ConnectionPool(Generic[T]):
     acquire_timeout: float = 30.0
     connection_timeout: float = 10.0
     idle_timeout: float = 300.0  # 5 minutes
+    max_waiting: int = 100
 
-    _available: asyncio.Queue[T] = field(init=False)
-    _in_use: set[T] = field(default_factory=set, init=False)
-    _size: int = field(default=0, init=False)
-    _lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False)
+    # (connection, when it became idle), most recently used last
+    _idle: list[tuple[T, float]] = field(default_factory=list, init=False)
+    _in_use: list[T] = field(default_factory=list, init=False)
+    _discarded: list[T] = field(default_factory=list, init=False)
+    _connecting: int = field(default=0, init=False)
+    # The source's own ceiling, found by being refused; forgotten after a while.
+    _ceiling: int = field(default=0, init=False)
+    _ceiling_until: float = field(default=0.0, init=False)
+    _line: Line = field(default_factory=Line, init=False)
     _closed: bool = field(default=False, init=False)
-
-    def __post_init__(self) -> None:
-        self._available = asyncio.Queue(maxsize=self.max_size)
+    _retired: bool = field(default=False, init=False)
 
     async def initialize(self) -> None:
         """Initialize the pool with minimum connections."""
         for _ in range(self.min_size):
-            conn = await self._create_connection()
-            await self._available.put(conn)
+            self._idle.append((await self._connect(), time.monotonic()))
 
-    async def _create_connection(self) -> T:
-        """Create a new connection."""
-        async with self._lock:
-            if self._size >= self.max_size:
-                raise ConnectionError(
-                    f"Connection pool exhausted (max={self.max_size})",
-                    connection_id=self.connector.connection_id,
-                )
+    async def _connect(self) -> T:
+        try:
+            return await asyncio.wait_for(
+                self.connector.connect(),
+                timeout=self.connection_timeout,
+            )
+        except asyncio.TimeoutError:
+            raise ConnectionError(
+                f"Connection timeout after {self.connection_timeout}s",
+                connection_id=self.connector.connection_id,
+            )
 
+    def _limit(self) -> int:
+        if self._ceiling and time.monotonic() < self._ceiling_until:
+            return min(self._ceiling, self.max_size)
+        return self.max_size
+
+    def _can_serve(self) -> bool:
+        return (
+            self._closed
+            or bool(self._idle)
+            or len(self._in_use) + self._connecting < self._limit()
+        )
+
+    def _claim(self) -> T | None:
+        """An idle connection, or None for the right to open one."""
+        if self._idle and not self._closed:
+            conn = self._idle.pop()[0]
+            self._in_use.append(conn)
+            return conn
+        self._connecting += 1
+        return None
+
+    def _unclaim(self, conn: T | None) -> None:
+        if conn is None:
+            self._connecting -= 1
+        else:
+            self._in_use.remove(conn)
+            self._idle.append((conn, time.monotonic()))
+
+    async def _checkout(self) -> T:
+        deadline = time.monotonic() + self.acquire_timeout
+        first = False
+        while True:
             try:
-                conn = await asyncio.wait_for(
-                    self.connector.connect(),
-                    timeout=self.connection_timeout,
+                conn = await self._line.enter(
+                    self._can_serve, self._claim, self._unclaim,
+                    timeout=max(0.0, deadline - time.monotonic()),
+                    max_waiting=self.max_waiting,
+                    first=first,
                 )
-                self._size += 1
-                return conn
+            except LineFull:
+                raise BusyError("Too many queries are already waiting for this data source")
             except asyncio.TimeoutError:
+                raise BusyError(
+                    f"No connection to this data source came free in {self.acquire_timeout:g}s"
+                )
+            first = True  # whoever has had a turn keeps its place
+            if self._closed:
+                self._unclaim(conn)
                 raise ConnectionError(
-                    f"Connection timeout after {self.connection_timeout}s",
+                    "Connection pool is closed",
                     connection_id=self.connector.connection_id,
                 )
+            if conn is not None:
+                if await self._validate_connection(conn):
+                    return conn
+                await self._give_up(conn)
+                continue
+            try:
+                conn = await self._connect()
+            except ConnectionError:
+                if not self._in_use:
+                    raise
+                self._ceiling = len(self._in_use)
+                self._ceiling_until = time.monotonic() + self.idle_timeout
+                continue
+            else:
+                self._in_use.append(conn)
+                return conn
+            finally:
+                self._connecting -= 1
+                self._line.serve()  # its place may be free again
+
+    async def _give_up(self, conn: T) -> None:
+        """Drop a connection that is checked out."""
+        self._in_use.remove(conn)
+        try:
+            await self.connector.close_connection(conn)
+        except Exception:
+            pass
+        finally:
+            self._line.serve()
+
+    def discard(self, conn: T) -> None:
+        """Do not reuse ``conn``: it is closed when it is returned."""
+        self._discarded.append(conn)
 
     @asynccontextmanager
     async def acquire(self) -> AsyncIterator[T]:
         """Acquire a connection from the pool."""
-        if self._closed:
-            raise ConnectionError(
-                "Connection pool is closed",
-                connection_id=self.connector.connection_id,
-            )
-
-        conn: T | None = None
-
+        conn = await self._checkout()
+        broken = False
         try:
-            # Try to get from available
-            try:
-                conn = self._available.get_nowait()
-            except asyncio.QueueEmpty:
-                # Create new if under max
-                if self._size < self.max_size:
-                    conn = await self._create_connection()
-                else:
-                    # Wait for available connection
-                    try:
-                        conn = await asyncio.wait_for(
-                            self._available.get(),
-                            timeout=self.acquire_timeout,
-                        )
-                    except asyncio.TimeoutError:
-                        raise ConnectionError(
-                            f"Timeout waiting for connection (timeout={self.acquire_timeout}s)",
-                            connection_id=self.connector.connection_id,
-                        )
-
-            # Validate connection
-            if not await self._validate_connection(conn):
-                # Connection invalid, create new one
-                await self._discard_connection(conn)
-                conn = await self._create_connection()
-
-            self._in_use.add(conn)
             yield conn
-
+        except (asyncio.CancelledError, asyncio.TimeoutError):
+            broken = True
+            raise
         finally:
-            if conn is not None:
-                self._in_use.discard(conn)
-                if not self._closed:
-                    try:
-                        self._available.put_nowait(conn)
-                    except asyncio.QueueFull:
-                        await self._discard_connection(conn)
+            if conn in self._discarded:
+                self._discarded.remove(conn)
+                broken = True
+            if broken or self._closed or self._retired:
+                await self._give_up(conn)
+            else:
+                self._in_use.remove(conn)
+                self._idle.append((conn, time.monotonic()))
+                self._line.serve()
+                loop = asyncio.get_running_loop()
+                loop.call_later(self.idle_timeout, self._trim)
+                loop.call_later(self.idle_timeout * _LONG_IDLE, self._trim)
+
+    def _trim(self) -> None:
+        """Close connections left idle: all but one after ``idle_timeout``, that
+        one too when the source has gone unused for much longer."""
+        now = time.monotonic()
+        while self._idle:
+            age = now - self._idle[0][1]
+            patience = self.idle_timeout * (1 if len(self._idle) > 1 else _LONG_IDLE)
+            if age < patience * 0.99:  # timers may fire a shade early
+                return
+            conn = self._idle.pop(0)[0]
+            asyncio.ensure_future(self.connector.close_connection(conn))
 
     async def _validate_connection(self, conn: T) -> bool:
         """Validate a connection is still usable."""
@@ -340,49 +418,43 @@ class ConnectionPool(Generic[T]):
                 self.connector.test_connection(conn),
                 timeout=5.0,
             )
+        except asyncio.CancelledError:
+            await self._give_up(conn)
+            raise
         except Exception:
             return False
 
-    async def _discard_connection(self, conn: T) -> None:
-        """Discard a connection."""
-        async with self._lock:
-            self._size -= 1
-        try:
-            await self.connector.close_connection(conn)
-        except Exception:
-            pass
+    async def retire(self) -> None:
+        """Stop keeping connections: the idle ones close now, the others when
+        their query is done."""
+        self._retired = True
+        while self._idle:
+            try:
+                await self.connector.close_connection(self._idle.pop()[0])
+            except Exception:
+                pass
 
     async def close(self) -> None:
         """Close all connections in the pool."""
         self._closed = True
-
-        # Close available connections
-        while True:
-            try:
-                conn = self._available.get_nowait()
-                await self.connector.close_connection(conn)
-            except asyncio.QueueEmpty:
-                break
-
-        # Close in-use connections
-        for conn in list(self._in_use):
+        connections = [c for c, _ in self._idle] + list(self._in_use)
+        self._idle.clear()
+        for conn in connections:
             try:
                 await self.connector.close_connection(conn)
             except Exception:
                 pass
-
-        self._in_use.clear()
-        self._size = 0
+        self._line.serve()
 
     @property
     def size(self) -> int:
         """Current pool size."""
-        return self._size
+        return len(self._idle) + len(self._in_use)
 
     @property
     def available_count(self) -> int:
         """Number of available connections."""
-        return self._available.qsize()
+        return len(self._idle)
 
     @property
     def in_use_count(self) -> int:

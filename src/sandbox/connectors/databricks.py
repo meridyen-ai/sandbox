@@ -10,7 +10,8 @@ from __future__ import annotations
 
 from typing import Any
 
-from sandbox.connectors.dbapi import DBAPIConnector, _close_quietly, _column_row, _kind, _run
+from sandbox.connectors.dbapi import DBAPIConnector, _close_quietly, _column_row, _kind
+from sandbox.connectors.threads import run_on
 
 
 class DatabricksConnector(DBAPIConnector):
@@ -92,7 +93,8 @@ class DatabricksConnector(DBAPIConnector):
     async def get_table_entries(
         self, conn: Any, schema: str | None = None
     ) -> list[dict[str, Any]]:
-        rows = await _run(
+        rows = await run_on(
+            conn,
             lambda: self._metadata(
                 conn, "tables", catalog_name=self._catalog(), schema_name=self._schema(schema)
             )
@@ -106,7 +108,8 @@ class DatabricksConnector(DBAPIConnector):
     async def get_all_columns(
         self, conn: Any, schema: str | None = None, table: str | None = None
     ) -> dict[str, list[dict[str, Any]]]:
-        rows = await _run(
+        rows = await run_on(
+            conn,
             lambda: self._metadata(
                 conn,
                 "columns",

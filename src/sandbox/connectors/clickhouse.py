@@ -53,6 +53,18 @@ class ClickHouseConnector(DBAPIConnector):
         cursor.close()
         return conn
 
+    def _run_query(
+        self, conn: Any, query: str, parameters: dict[str, Any] | None
+    ) -> Any:
+        cursor = conn.cursor()
+        # Without this the driver reads the whole result inside execute().
+        cursor.set_stream_results(True, 1000)
+        if parameters:
+            cursor.execute(*self._convert_parameters(query, parameters))
+        else:
+            cursor.execute(query)
+        return cursor
+
     def _convert_parameters(
         self, query: str, parameters: dict[str, Any]
     ) -> tuple[str, Any]:

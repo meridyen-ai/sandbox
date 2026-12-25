@@ -15,9 +15,10 @@ from pymysql.constants import CLIENT
 
 from sandbox.connectors.base import BaseConnector, QueryResult
 from sandbox.connectors.host_policy import verify_peer, vet_destination
+from sandbox.connectors.limits import ResultLimit
 from sandbox.connectors.tls import build_ssl_context, resolve_ssl_mode
 from sandbox.core.config import DatabaseConnectionConfig
-from sandbox.core.exceptions import ConnectionError, SQLExecutionError
+from sandbox.core.exceptions import BusyError, ConnectionError, SQLExecutionError
 from sandbox.core.logging import get_logger
 
 logger = get_logger(__name__)
@@ -191,15 +192,38 @@ class MySQLConnector(BaseConnector[Connection]):
                 error=str(e),
             )
 
+    @staticmethod
+    async def _allow(conn: Connection, seconds: float) -> None:
+        """Have the server end a statement that outlives ``seconds``, the
+        request's own limit, so an abandoned query does not run on."""
+        milliseconds = max(1, int(seconds)) * 1000
+        if getattr(conn, "_sandbox_statement_ms", None) == milliseconds:
+            return
+        try:
+            async with conn.cursor() as cursor:
+                await cursor.execute("SET SESSION max_execution_time = %s", (milliseconds,))
+        except Exception:  # noqa: BLE001 - MariaDB and others have no such setting
+            pass
+        conn._sandbox_statement_ms = milliseconds
+
     async def execute(
         self,
         conn: Connection,
         query: str,
         parameters: dict[str, Any] | None = None,
+        limit: ResultLimit | None = None,
     ) -> QueryResult:
-        """Execute a query and return results."""
+        """Execute a query and return results.
+
+        An unbuffered cursor, so rows arrive as they are read. When reading
+        stops early the connection is closed: closing the cursor instead would
+        receive everything that is left.
+        """
+        limit = limit or ResultLimit()
         try:
-            async with conn.cursor(aiomysql.DictCursor) as cursor:
+            await self._allow(conn, limit.timeout_seconds or self.config.query_timeout)
+            cursor = await conn.cursor(aiomysql.SSCursor)
+            try:
                 # Convert named parameters if needed
                 if parameters:
                     query, args = self._convert_parameters(query, parameters)
@@ -207,28 +231,40 @@ class MySQLConnector(BaseConnector[Connection]):
                 else:
                     await cursor.execute(query)
 
-                # Fetch results
-                rows_raw = await cursor.fetchall()
-
                 # Extract column info
                 if cursor.description:
                     columns = [desc[0] for desc in cursor.description]
                     column_types = [self._get_type_name(desc[1]) for desc in cursor.description]
+                    while True:
+                        batch = await cursor.fetchmany(limit.batch_size)
+                        if not batch or not limit.add(batch):
+                            break
+                    affected = len(limit.rows)
                 else:
                     columns = []
                     column_types = []
-
-                # Convert dict rows to tuples
-                rows = [tuple(row.values()) for row in rows_raw]
+                    affected = cursor.rowcount
 
                 return QueryResult(
                     columns=columns,
                     column_types=column_types,
-                    rows=rows,
-                    row_count=len(rows),
-                    affected_rows=cursor.rowcount,
+                    rows=limit.rows,
+                    row_count=len(limit.rows),
+                    affected_rows=affected,
+                    truncated=limit.truncated,
                 )
+            except BaseException:
+                if cursor.description:
+                    conn.close()  # rows may still be on the way
+                raise
+            finally:
+                if limit.truncated:
+                    conn.close()
+                elif not conn.closed:
+                    await cursor.close()
 
+        except BusyError:
+            raise
         except aiomysql.ProgrammingError as e:
             raise SQLExecutionError(
                 f"SQL error: {e}",
@@ -261,6 +297,7 @@ class MySQLConnector(BaseConnector[Connection]):
         conn: Connection,
         query: str,
         parameters: dict[str, Any] | None = None,
+        limit: ResultLimit | None = None,
     ) -> QueryResult:
         """Execute a caller's query inside a READ ONLY transaction.
 
@@ -272,7 +309,7 @@ class MySQLConnector(BaseConnector[Connection]):
         opens a new one.
         """
         if self._read_only_unsupported:
-            return await self.execute(conn, query, parameters)
+            return await self.execute(conn, query, parameters, limit=limit)
 
         try:
             async with conn.cursor() as cursor:
@@ -284,7 +321,7 @@ class MySQLConnector(BaseConnector[Connection]):
                 connection_id=self.connection_id,
                 error=str(e),
             )
-            return await self.execute(conn, query, parameters)
+            return await self.execute(conn, query, parameters, limit=limit)
         except Exception as e:
             raise SQLExecutionError(
                 f"Query execution failed: {e}",
@@ -293,7 +330,7 @@ class MySQLConnector(BaseConnector[Connection]):
             )
 
         try:
-            result = await self.execute(conn, query, parameters)
+            result = await self.execute(conn, query, parameters, limit=limit)
         except Exception:
             try:
                 await asyncio.wait_for(
@@ -310,6 +347,8 @@ class MySQLConnector(BaseConnector[Connection]):
             conn.close()
             raise
 
+        if result.truncated:
+            return result  # the connection is closed, which ends the transaction
         try:
             await asyncio.wait_for(
                 self._end_transaction(conn, "COMMIT"),

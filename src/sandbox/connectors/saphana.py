@@ -6,19 +6,17 @@ Provides async SAP HANA connectivity using hdbcli wrapped in asyncio executor.
 
 from __future__ import annotations
 
-import asyncio
-from concurrent.futures import ThreadPoolExecutor
 from typing import Any, AsyncGenerator
 
 from sandbox.connectors.base import BaseConnector, QueryResult
 from sandbox.connectors.host_policy import vet_destination
+from sandbox.connectors.limits import ResultLimit
+from sandbox.connectors.threads import open_connection, retire, run_on
 from sandbox.connectors.tls import resolve_ssl_mode, system_ca_file
-from sandbox.core.exceptions import ConnectionError, SQLExecutionError
+from sandbox.core.exceptions import BusyError, ConnectionError, SQLExecutionError
 from sandbox.core.logging import get_logger
 
 logger = get_logger(__name__)
-
-_executor = ThreadPoolExecutor(max_workers=10)
 
 
 def hana_tls_params(
@@ -106,6 +104,10 @@ class SAPHANAConnector(BaseConnector[Any]):
                 if cfg.schema_name:
                     conn_params["currentSchema"] = cfg.schema_name
                 conn_params.update(tls_params)
+                # Driver-level timeouts (ms): a blocked query or an unresponsive
+                # server fails instead of holding its thread forever.
+                conn_params["connectTimeout"] = max(1, int(cfg.connection_timeout)) * 1000
+                conn_params["communicationTimeout"] = max(1, int(cfg.query_timeout)) * 1000
 
                 return dbapi.connect(**conn_params)
             except Exception as e:
@@ -116,8 +118,7 @@ class SAPHANAConnector(BaseConnector[Any]):
                     cause=e,
                 )
 
-        loop = asyncio.get_event_loop()
-        conn = await loop.run_in_executor(_executor, _connect)
+        conn = await open_connection(_connect, "hana")
 
         self._logger.debug(
             "connection_created",
@@ -129,24 +130,18 @@ class SAPHANAConnector(BaseConnector[Any]):
         return conn
 
     async def close_connection(self, conn: Any) -> None:
-        """Close a SAP HANA connection."""
-        try:
-            loop = asyncio.get_event_loop()
-            await loop.run_in_executor(_executor, conn.close)
-        except Exception as e:
-            self._logger.warning(
-                "connection_close_error",
-                connection_id=self.connection_id,
-                error=str(e),
-            )
+        """Close a SAP HANA connection (on its own thread, without waiting)."""
+        retire(conn)
 
     async def execute(
         self,
         conn: Any,
         query: str,
         parameters: dict[str, Any] | None = None,
+        limit: ResultLimit | None = None,
     ) -> QueryResult:
         """Execute a query and return results."""
+        limit = limit or ResultLimit()
 
         def _execute() -> QueryResult:
             try:
@@ -160,8 +155,7 @@ class SAPHANAConnector(BaseConnector[Any]):
                 if cursor.description:
                     columns = [desc[0] for desc in cursor.description]
                     column_types = [str(desc[1]) for desc in cursor.description]
-                    rows = cursor.fetchall() or []
-                    rows = [tuple(r) for r in rows]
+                    rows = limit.read(cursor.fetchmany)
                 else:
                     columns = []
                     column_types = []
@@ -173,7 +167,10 @@ class SAPHANAConnector(BaseConnector[Any]):
                     rows=rows,
                     row_count=len(rows),
                     affected_rows=cursor.rowcount if cursor.rowcount >= 0 else 0,
+                    truncated=limit.truncated,
                 )
+            except BusyError:
+                raise
             except Exception as e:
                 raise SQLExecutionError(
                     f"Query execution failed: {e}",
@@ -181,8 +178,7 @@ class SAPHANAConnector(BaseConnector[Any]):
                     cause=e,
                 )
 
-        loop = asyncio.get_event_loop()
-        return await loop.run_in_executor(_executor, _execute)
+        return await run_on(conn, _execute)
 
     async def execute_streaming(
         self,
@@ -206,11 +202,10 @@ class SAPHANAConnector(BaseConnector[Any]):
                 cursor.execute(q)
             return cursor
 
-        loop = asyncio.get_event_loop()
         try:
-            cursor = await loop.run_in_executor(_executor, _prepare, query, parameters)
+            cursor = await run_on(conn, _prepare, query, parameters)
             while True:
-                batch = await loop.run_in_executor(_executor, _fetch_batch, cursor)
+                batch = await run_on(conn, _fetch_batch, cursor)
                 if not batch:
                     break
                 yield batch
@@ -245,8 +240,7 @@ class SAPHANAConnector(BaseConnector[Any]):
             )
             return [{"name": row[0], "type": row[1]} for row in cursor.fetchall()]
 
-        loop = asyncio.get_event_loop()
-        return await loop.run_in_executor(_executor, _get_entries)
+        return await run_on(conn, _get_entries)
 
     async def get_columns(
         self, conn: Any, table: str, schema: str | None = None
@@ -275,8 +269,7 @@ class SAPHANAConnector(BaseConnector[Any]):
             )
             return [_column_row(row) for row in cursor.fetchall()]
 
-        loop = asyncio.get_event_loop()
-        return await loop.run_in_executor(_executor, _get_columns)
+        return await run_on(conn, _get_columns)
 
     async def get_all_columns(
         self, conn: Any, schema: str | None = None
@@ -311,8 +304,7 @@ class SAPHANAConnector(BaseConnector[Any]):
                 tables.setdefault(row[0], []).append(_column_row(row[1:]))
             return tables
 
-        loop = asyncio.get_event_loop()
-        return await loop.run_in_executor(_executor, _get_all_columns)
+        return await run_on(conn, _get_all_columns)
 
     async def test_connection(self, conn: Any) -> bool:
         """Test if connection is valid."""
@@ -325,8 +317,7 @@ class SAPHANAConnector(BaseConnector[Any]):
             except Exception:
                 return False
 
-        loop = asyncio.get_event_loop()
-        return await loop.run_in_executor(_executor, _test)
+        return await run_on(conn, _test)
 
 
 def _schema_filter(schema: str | None) -> tuple[str, tuple[Any, ...]]:
