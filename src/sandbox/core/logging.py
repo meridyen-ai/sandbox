@@ -8,7 +8,10 @@ production environments and log aggregation systems.
 from __future__ import annotations
 
 import logging
+import os
+import re
 import sys
+import traceback
 from typing import Any
 
 import structlog
@@ -30,6 +33,63 @@ def _add_sandbox_context(
         event_dict["space_id"] = config.platform.space_id
     event_dict["execution_mode"] = config.execution_mode.value
     event_dict["environment"] = config.environment
+    return event_dict
+
+
+# Text that a log line gives only the length of: logs sit outside the app's permissions and retention
+# periods, and a statement, a script or their output carries customer data. SANDBOX_LOG_QUERY_TEXT=1 puts
+# it back on a test server (off by default). Same rule as data-analyst's helpers/log_text.py.
+_TEXT_KEYS = {
+    "query", "sql", "statement", "code", "prompt", "question", "answer", "content", "stdout", "stderr",
+    "query_preview", "sql_preview", "code_preview", "output_preview",
+}
+_ERROR_KEYS = {"error", "error_message", "exception", "reason", "detail"}
+_STATEMENT = re.compile(
+    r"\b(LINE \d+:|SELECT\s|WITH\s+\w+\s+AS\b|INSERT\s+INTO\s|UPDATE\s+\S+\s+SET\s|DELETE\s+FROM\s|EXEC(UTE)?\s).*",
+    re.IGNORECASE | re.DOTALL,
+)
+_QUOTED = re.compile(r"'(?:[^']|'')*'")
+_DIGITS = re.compile(r"\d{5,}")
+_MAIL = re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+")
+
+
+def _query_text_logged() -> bool:
+    return (os.getenv("SANDBOX_LOG_QUERY_TEXT") or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def failure_text(error: Any) -> str:
+    """An error without the statement, quoted values, long numbers or addresses it repeats."""
+    text = _STATEMENT.sub("<statement>", str(error))
+    return _MAIL.sub("<mail>", _DIGITS.sub("<number>", _QUOTED.sub("'…'", text)))
+
+
+def _without_query_text(
+    logger: logging.Logger, method_name: str, event_dict: dict[str, Any]
+) -> dict[str, Any]:
+    """Lengths in place of query text, reasons in place of full database errors."""
+    exc_info = event_dict.pop("exc_info", None)
+    if exc_info:
+        if isinstance(exc_info, BaseException):
+            exc_info = (type(exc_info), exc_info, exc_info.__traceback__)
+        elif not isinstance(exc_info, tuple):
+            exc_info = sys.exc_info()
+        if exc_info[0] is not None:
+            text = "".join(traceback.format_exception(*exc_info))
+            if not _query_text_logged():
+                seen, link = set(), exc_info[1]
+                while link is not None and id(link) not in seen:
+                    seen.add(id(link))
+                    if str(link):
+                        text = text.replace(str(link), failure_text(link))
+                    link = link.__cause__ or link.__context__
+            event_dict["exception"] = text.rstrip()
+    if _query_text_logged():
+        return event_dict
+    for key, value in event_dict.items():
+        if key in _TEXT_KEYS and isinstance(value, str):
+            event_dict[key] = f"<{len(value)} chars>"
+        elif key in _ERROR_KEYS and key != "exception" and isinstance(value, str):
+            event_dict[key] = failure_text(value)
     return event_dict
 
 
@@ -114,6 +174,7 @@ def setup_logging(
         structlog.processors.StackInfoRenderer(),
         structlog.processors.UnicodeDecoder(),
         _add_sandbox_context,
+        _without_query_text,
         _filter_sensitive_data,
         _truncate_large_values,
     ]
@@ -121,7 +182,6 @@ def setup_logging(
     if json_format:
         # Production: JSON format for log aggregation
         processors = shared_processors + [
-            structlog.processors.format_exc_info,
             structlog.processors.JSONRenderer(),
         ]
     else:
