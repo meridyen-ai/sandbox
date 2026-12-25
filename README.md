@@ -153,7 +153,6 @@ meridyen-sandbox/
 │   ├── connectors/        # Database connectors
 │   ├── core/              # Configuration, logging, exceptions
 │   ├── execution/         # Python/SQL execution sandboxing
-│   ├── handlers/          # Database-specific handlers
 │   ├── proto/             # gRPC protocol definitions
 │   ├── services/          # REST API and gRPC services
 │   └── visualization/     # Chart/visualization generation
