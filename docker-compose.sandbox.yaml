@@ -26,7 +26,7 @@ services:
     restart: unless-stopped
 
     ports:
-      - "${SANDBOX_PG_PORT:-35433}:5432"
+      - "${SANDBOX_PG_BIND:-127.0.0.1}:${SANDBOX_PG_PORT:-35433}:5432"
 
     environment:
       - POSTGRES_DB=sandbox_uploads
