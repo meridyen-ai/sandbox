@@ -55,6 +55,10 @@ class FakeCursor:
     def fetchall(self):
         return list(self._rows)
 
+    def fetchmany(self, size=1):
+        batch, self._rows = self._rows[:size], self._rows[size:]
+        return batch
+
     def close(self):
         pass
 

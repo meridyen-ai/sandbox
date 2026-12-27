@@ -43,6 +43,41 @@ class LibpqConnector(DBAPIConnector):
         conn.autocommit = True
         return conn
 
+    def _run_query(
+        self, conn: Any, query: str, parameters: dict[str, Any] | None
+    ) -> Any:
+        """The caller's query through a server-side cursor: a client cursor
+        receives the whole result inside execute(). A server that cannot
+        declare a cursor gets the client one."""
+        import psycopg2
+
+        conn.autocommit = False  # a cursor lives inside a transaction
+        cursor = conn.cursor(name="sandbox_result")
+        try:
+            if parameters:
+                cursor.execute(*self._convert_parameters(query, parameters))
+            else:
+                cursor.execute(query)
+        except (psycopg2.NotSupportedError, psycopg2.errors.SyntaxError):
+            conn.rollback()
+            conn.autocommit = True
+            return super()._run_query(conn, query, parameters)
+        except Exception:
+            conn.rollback()
+            conn.autocommit = True
+            raise
+        return cursor
+
+    def _has_result(self, cursor: Any) -> bool:
+        # A server-side cursor has no description before its first fetch.
+        return bool(cursor.name) or bool(cursor.description)
+
+    def _finish_query(self, conn: Any, cursor: Any, truncated: bool) -> None:
+        super()._finish_query(conn, cursor, truncated)
+        if not conn.autocommit and not truncated:
+            conn.commit()
+            conn.autocommit = True
+
 
 class RedshiftConnector(InformationSchemaMixin, LibpqConnector):
     """Amazon Redshift (provisioned clusters and Serverless workgroups)."""

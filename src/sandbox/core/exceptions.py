@@ -157,6 +157,15 @@ class TimeoutError(SandboxError):
         self.details["execution_type"] = execution_type
 
 
+class BusyError(SandboxError):
+    """No room to take the request now; it may be retried (HTTP 503)."""
+
+    def __init__(self, message: str, *, retry_after: int = 5, **kwargs: Any) -> None:
+        super().__init__(message, error_code="SandboxBusy", **kwargs)
+        self.retry_after = retry_after
+        self.details["retry_after"] = retry_after
+
+
 class ResourceLimitError(SandboxError):
     """Resource limit exceeded (memory, CPU, output size)."""
 

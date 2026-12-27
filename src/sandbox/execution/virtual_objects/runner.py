@@ -11,7 +11,8 @@ from __future__ import annotations
 from typing import Any
 
 from sandbox.connectors.base import QueryResult
-from sandbox.core.exceptions import SQLExecutionError
+from sandbox.connectors.limits import ResultLimit
+from sandbox.core.exceptions import BusyError, SQLExecutionError
 from sandbox.execution.virtual_objects.cache import result_cache
 from sandbox.execution.virtual_objects.errors import VirtualObjectError, sanitize
 from sandbox.execution.virtual_objects.expander import context_for, expand
@@ -36,13 +37,14 @@ async def execute_plan(
     *,
     original_sql: str,
     parameters: dict[str, Any] | None = None,
+    limit: ResultLimit | None = None,
 ) -> QueryResult:
     """Execute ``plan``; errors come back scrubbed and quoting ``original_sql``."""
     if plan.noop:
-        return await connector.execute(conn, plan.sql, parameters)
+        return await connector.execute(conn, plan.sql, parameters, limit=limit)
     try:
-        result = await connector.execute_plan(conn, plan, parameters)
-    except VirtualObjectError:
+        result = await connector.execute_plan(conn, plan, parameters, limit=limit)
+    except (VirtualObjectError, BusyError):
         raise
     except Exception as e:
         message = getattr(e, "message", None) or str(e)

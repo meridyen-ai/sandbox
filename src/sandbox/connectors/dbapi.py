@@ -3,35 +3,35 @@ DB-API Connector
 
 Base for the engines whose Python driver is a synchronous DB-API 2.0 module
 (or can be given a cursor that looks like one). Everything the async
-``BaseConnector`` interface asks for is done here, on a worker thread; an
+``BaseConnector`` interface asks for is done here, on the connection's own
+thread (connectors/threads.py); an
 engine's own connector says how to open a connection and how to read its
 catalog.
 """
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import os
 import re
 import tempfile
-from concurrent.futures import ThreadPoolExecutor
-from typing import Any, AsyncGenerator
+from itertools import islice
+from typing import Any, AsyncGenerator, Iterable, Iterator
 
 from sandbox.connectors.base import BaseConnector, QueryResult
 from sandbox.connectors.host_policy import vet_destination
+from sandbox.connectors.limits import ResultLimit
+from sandbox.connectors.threads import open_connection, retire, run_on
 from sandbox.connectors.tls import (
     VERIFYING_SSL_MODES,
     is_pem,
     resolve_ssl_mode,
     system_ca_file,
 )
-from sandbox.core.exceptions import ConnectionError, SQLExecutionError
+from sandbox.core.exceptions import BusyError, ConnectionError, SQLExecutionError
 from sandbox.core.logging import get_logger
 
 logger = get_logger(__name__)
-
-_executor = ThreadPoolExecutor(max_workers=16, thread_name_prefix="dbapi")
 
 # :name, but not the second colon of a ::cast.
 _NAMED_PARAM = re.compile(r"(?<!:):(\w+)")
@@ -177,7 +177,7 @@ class DBAPIConnector(BaseConnector[Any]):
                     cause=e,
                 )
 
-        conn = await _run(_connect)
+        conn = await open_connection(_connect, self.db_type)
         self._logger.debug(
             "connection_created",
             connection_id=self.connection_id,
@@ -187,14 +187,8 @@ class DBAPIConnector(BaseConnector[Any]):
         return conn
 
     async def close_connection(self, conn: Any) -> None:
-        try:
-            await _run(conn.close)
-        except Exception as e:
-            self._logger.warning(
-                "connection_close_error",
-                connection_id=self.connection_id,
-                error=str(e),
-            )
+        # On its own thread, without waiting: safe while being cancelled.
+        retire(conn)
 
     def _run_query(
         self, conn: Any, query: str, parameters: dict[str, Any] | None
@@ -212,20 +206,24 @@ class DBAPIConnector(BaseConnector[Any]):
         conn: Any,
         query: str,
         parameters: dict[str, Any] | None = None,
+        limit: ResultLimit | None = None,
     ) -> QueryResult:
+        limit = limit or ResultLimit()
+
         def _execute() -> QueryResult:
             try:
                 cursor = self._run_query(conn, query, parameters)
                 try:
-                    if cursor.description:
+                    columns, column_types, rows = [], [], []
+                    if self._has_result(cursor):
+                        rows = limit.read(cursor.fetchmany)
+                        # Read after the rows: a server-side cursor describes
+                        # its columns with the first batch.
                         columns = [desc[0] for desc in cursor.description]
                         column_types = [
                             str(getattr(desc[1], "name", None) or desc[1])
                             for desc in cursor.description
                         ]
-                        rows = [tuple(r) for r in (cursor.fetchall() or [])]
-                    else:
-                        columns, column_types, rows = [], [], []
                     affected = getattr(cursor, "rowcount", -1)
                     return QueryResult(
                         columns=columns,
@@ -233,9 +231,12 @@ class DBAPIConnector(BaseConnector[Any]):
                         rows=rows,
                         row_count=len(rows),
                         affected_rows=affected if isinstance(affected, int) and affected >= 0 else 0,
+                        truncated=limit.truncated,
                     )
                 finally:
-                    _close_quietly(cursor)
+                    self._finish_query(conn, cursor, limit.truncated)
+            except BusyError:
+                raise
             except Exception as e:
                 raise SQLExecutionError(
                     f"Query execution failed: {e}",
@@ -243,7 +244,16 @@ class DBAPIConnector(BaseConnector[Any]):
                     cause=e,
                 )
 
-        return await _run(_execute)
+        return await run_on(conn, _execute)
+
+    def _has_result(self, cursor: Any) -> bool:
+        return bool(cursor.description)
+
+    def _finish_query(self, conn: Any, cursor: Any, truncated: bool) -> None:
+        # After an early stop the connection is dropped by the caller; closing
+        # its cursor could first read everything that is left.
+        if not truncated:
+            _close_quietly(cursor)
 
     async def execute_streaming(
         self,
@@ -257,9 +267,9 @@ class DBAPIConnector(BaseConnector[Any]):
 
         cursor = None
         try:
-            cursor = await _run(self._run_query, conn, query, parameters)
+            cursor = await run_on(conn, self._run_query, conn, query, parameters)
             while True:
-                batch = await _run(_fetch_batch, cursor)
+                batch = await run_on(conn, _fetch_batch, cursor)
                 if not batch:
                     break
                 yield batch
@@ -271,7 +281,10 @@ class DBAPIConnector(BaseConnector[Any]):
             )
         finally:
             if cursor is not None:
-                await _run(_close_quietly, cursor)
+                try:
+                    await run_on(conn, self._finish_query, conn, cursor, False)
+                except ConnectionError:
+                    pass  # retired: closing the connection ends the cursor
 
     def _fetch(self, conn: Any, sql: str, args: Any) -> list[Any]:
         cursor = conn.cursor()
@@ -298,13 +311,13 @@ class DBAPIConnector(BaseConnector[Any]):
                 seen.setdefault(row[0], {"name": row[0], "type": _kind(row[1])})
             return sorted(seen.values(), key=lambda e: str(e["name"]).lower())
 
-        return await _run(_entries)
+        return await run_on(conn, _entries)
 
     async def get_columns(
         self, conn: Any, table: str, schema: str | None = None
     ) -> list[dict[str, Any]]:
         sql, args = self._columns_query(self._schema(schema), table)
-        rows = await _run(self._fetch, conn, sql, args)
+        rows = await run_on(conn, self._fetch, conn, sql, args)
         return [_column_row(row[1:]) for row in rows]
 
     async def get_all_columns(
@@ -313,7 +326,7 @@ class DBAPIConnector(BaseConnector[Any]):
         """Columns of every table and view of the schema in one query."""
         sql, args = self._columns_query(self._schema(schema), None)
         tables: dict[str, list[dict[str, Any]]] = {}
-        for row in await _run(self._fetch, conn, sql, args):
+        for row in await run_on(conn, self._fetch, conn, sql, args):
             tables.setdefault(row[0], []).append(_column_row(row[1:]))
         return tables
 
@@ -325,7 +338,7 @@ class DBAPIConnector(BaseConnector[Any]):
             except Exception:
                 return False
 
-        return await _run(_test)
+        return await run_on(conn, _test)
 
     def _schema(self, schema: str | None) -> str | None:
         return schema or self.config.schema_name or self._default_schema()
@@ -395,11 +408,11 @@ class SimpleCursor:
     def __init__(self) -> None:
         self.description: list[tuple[Any, ...]] | None = None
         self.rowcount = -1
-        self._rows: list[tuple[Any, ...]] = []
-        self._position = 0
+        self._rows: Iterator[tuple[Any, ...]] = iter(())
 
-    def _run(self, sql: str) -> tuple[list[tuple[str, str]], list[tuple[Any, ...]]]:
-        """Run ``sql``; return ``([(column, type)], rows)``."""
+    def _run(self, sql: str) -> tuple[list[tuple[str, str]], Iterable[tuple[Any, ...]]]:
+        """Run ``sql``; return ``([(column, type)], rows)``. ``rows`` may be a
+        generator that fetches further pages only when they are read."""
         raise NotImplementedError
 
     def execute(self, operation: str, parameters: Any = None) -> None:
@@ -411,21 +424,16 @@ class SimpleCursor:
             if columns
             else None
         )
-        self._rows = rows
-        self._position = 0
+        self._rows = iter(rows)
 
     def fetchall(self) -> list[tuple[Any, ...]]:
-        rows = self._rows[self._position:]
-        self._position = len(self._rows)
-        return rows
+        return list(self._rows)
 
     def fetchmany(self, size: int = 1000) -> list[tuple[Any, ...]]:
-        rows = self._rows[self._position:self._position + size]
-        self._position += len(rows)
-        return rows
+        return list(islice(self._rows, size))
 
     def close(self) -> None:
-        self._rows = []
+        self._rows = iter(())
 
 
 def sql_literal(value: Any) -> str:
@@ -449,10 +457,6 @@ def _close_quietly(cursor: Any) -> None:
         cursor.close()
     except Exception:
         pass
-
-
-async def _run(fn: Any, *args: Any) -> Any:
-    return await asyncio.get_running_loop().run_in_executor(_executor, fn, *args)
 
 
 def _kind(value: Any) -> str:

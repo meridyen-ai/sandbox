@@ -24,21 +24,25 @@ import sysconfig
 import tempfile
 import time
 import traceback
-from concurrent.futures import ProcessPoolExecutor, TimeoutError as FuturesTimeoutError
-from contextlib import redirect_stdout, redirect_stderr
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
+from contextlib import asynccontextmanager, redirect_stdout, redirect_stderr
 from dataclasses import dataclass, field
 from multiprocessing import Pipe, Process
 from multiprocessing.connection import Connection
-from typing import Any
+from typing import Any, AsyncIterator
 
 from sandbox.core.config import get_config, SecurityConfig, ResourceLimitsConfig
+from sandbox.core.env import env_int
 from sandbox.core.exceptions import (
+    BusyError,
     PythonExecutionError,
     BannedOperationError,
     TimeoutError,
     MemoryLimitError,
     OutputSizeLimitError,
 )
+from sandbox.core.line import Line, LineFull
+from sandbox.core.memory import memory_limit_bytes
 from sandbox.core.logging import get_logger, log_security_event
 from sandbox.execution.base import (
     BaseExecutor,
@@ -782,6 +786,51 @@ def _execute_confined(
         })
 
 
+def python_slots(run_mb: int) -> int:
+    """How many runs of ``run_mb`` may go at once: half the container's memory,
+    1 to 16. ``SANDBOX_PYTHON_MAX_CONCURRENT`` overrides."""
+    derived = min(16, max(1, memory_limit_bytes() // 2 // (run_mb * 1024 * 1024)))
+    return env_int("SANDBOX_PYTHON_MAX_CONCURRENT", derived)
+
+
+class _RunSlots:
+    """Room for runs, first come first served. A run asking for more memory
+    than usual takes more slots; a few wait for room, the others are told the
+    service is busy."""
+
+    def __init__(self, total: int, max_waiting: int, wait_seconds: int) -> None:
+        self.total = self._free = total
+        self._max_waiting = max_waiting
+        self._wait_seconds = wait_seconds
+        self._line = Line()
+
+    @asynccontextmanager
+    async def take(self, slots: int) -> AsyncIterator[None]:
+        slots = max(1, min(slots, self.total))
+
+        def claim() -> int:
+            self._free -= slots
+            return slots
+
+        def give_back(taken: int) -> None:
+            self._free += taken
+            self._line.serve()
+
+        try:
+            await self._line.enter(
+                lambda: self._free >= slots, claim, give_back,
+                timeout=self._wait_seconds, max_waiting=self._max_waiting,
+            )
+        except LineFull:
+            raise BusyError("Too many Python runs are already waiting")
+        except asyncio.TimeoutError:
+            raise BusyError(f"No room for a Python run came free in {self._wait_seconds}s")
+        try:
+            yield
+        finally:
+            give_back(slots)
+
+
 class PythonExecutor(BaseExecutor[PythonExecutionResult]):
     """
     Secure Python Execution Engine.
@@ -810,6 +859,14 @@ class PythonExecutor(BaseExecutor[PythonExecutionResult]):
         # use is unchanged: the child still sees only what preload_modules and
         # its allow-listing importer give it.
         SafeImporter(self.allowed_imports).preload_modules()
+        total = python_slots(self.config.max_memory_mb)
+        self._slots = _RunSlots(
+            total,
+            max_waiting=env_int("SANDBOX_PYTHON_QUEUE_LIMIT", 16, minimum=0),
+            wait_seconds=env_int("SANDBOX_PYTHON_QUEUE_TIMEOUT", 10),
+        )
+        # One thread per run waits for its child; nothing else uses them.
+        self._waiters = ThreadPoolExecutor(max_workers=total, thread_name_prefix="python-wait")
 
     async def validate(self, context: ExecutionContext, **kwargs: Any) -> list[str]:
         """Validate Python execution request."""
@@ -857,13 +914,14 @@ class PythonExecutor(BaseExecutor[PythonExecutionResult]):
             max_output = context.max_output_size_kb or self.config.max_output_size_kb
 
             # Execute in isolated process
-            result = await self._execute_isolated(
-                code=code,
-                input_data=input_data or {},
-                timeout=timeout,
-                max_memory_mb=max_memory,
-                max_output_kb=max_output,
-            )
+            async with self._slots.take(-(-max_memory // self.config.max_memory_mb)):
+                result = await self._execute_isolated(
+                    code=code,
+                    input_data=input_data or {},
+                    timeout=timeout,
+                    max_memory_mb=max_memory,
+                    max_output_kb=max_output,
+                )
 
             metrics.complete()
 
@@ -902,7 +960,7 @@ class PythonExecutor(BaseExecutor[PythonExecutionResult]):
             )
             return execution_result
 
-        except (TimeoutError, MemoryLimitError):
+        except (TimeoutError, MemoryLimitError, BusyError):
             raise
         except Exception as e:
             metrics.complete()
@@ -941,27 +999,27 @@ class PythonExecutor(BaseExecutor[PythonExecutionResult]):
             ),
         )
 
+        waiter = None
         try:
             process.start()
             # The child holds its own copy; with ours closed, the pipe reports
             # end-of-file as soon as the child is gone.
             result_writer.close()
 
-            # Wait for result with timeout
-            # Use asyncio to avoid blocking
-            loop = asyncio.get_event_loop()
-            result = await asyncio.wait_for(
-                loop.run_in_executor(None, _receive_result, result_reader, timeout + 5),
-                timeout=timeout + 10,
+            # Wait for the result off the loop
+            waiter = asyncio.wrap_future(
+                self._waiters.submit(_receive_result, result_reader, timeout + 5)
             )
-            return result
+            return await asyncio.wait_for(asyncio.shield(waiter), timeout=timeout + 10)
         except asyncio.TimeoutError:
-            process.kill()
-            process.join(timeout=1)
             return {"status": "timeout", "error": f"Execution timed out after {timeout}s"}
         finally:
+            # Also reached when the caller gave up: the child does not outlive it.
             if process.is_alive():
                 process.kill()
                 process.join(timeout=1)
+            if waiter is not None and not waiter.done():
+                # The dead child's pipe ends the wait; close it only after.
+                await asyncio.wait({waiter})
             result_reader.close()
             shutil.rmtree(workdir, ignore_errors=True)

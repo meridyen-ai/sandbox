@@ -90,7 +90,10 @@ class SandboxExecutionServicer:
             )
 
             # Build response
-            yield self._build_sql_response(request_id, result)
+            try:
+                yield self._build_sql_response(request_id, result)
+            finally:
+                result.release()
 
         except SandboxError as e:
             self._logger.warning(

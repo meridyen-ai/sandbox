@@ -12,7 +12,7 @@ personal access token.
 from __future__ import annotations
 
 import time
-from typing import Any
+from typing import Any, Iterable, Iterator
 
 from sandbox.connectors.dbapi import DBAPIConnector, SimpleCursor, sql_literal
 
@@ -24,7 +24,7 @@ class _DremioCursor(SimpleCursor):
         super().__init__()
         self._session = session
 
-    def _run(self, sql: str) -> tuple[list[tuple[str, str]], list[tuple[Any, ...]]]:
+    def _run(self, sql: str) -> tuple[list[tuple[str, str]], Iterable[tuple[Any, ...]]]:
         session = self._session
         body: dict[str, Any] = {"sql": sql}
         if session.context:
@@ -46,23 +46,31 @@ class _DremioCursor(SimpleCursor):
             time.sleep(delay)
             delay = min(delay * 1.5, 2.0)
 
-        columns: list[tuple[str, str]] = []
-        rows: list[tuple[Any, ...]] = []
         total = int(job.get("rowCount") or 0)
-        while True:
-            page = session.call(
-                "GET", f"/api/v3/job/{job_id}/results?offset={len(rows)}&limit={_PAGE}"
+
+        def _page(offset: int) -> dict[str, Any]:
+            return session.call(
+                "GET", f"/api/v3/job/{job_id}/results?offset={offset}&limit={_PAGE}"
             )
-            if not columns:
-                columns = [
-                    (field["name"], (field.get("type") or {}).get("name", ""))
-                    for field in page.get("schema", [])
-                ]
-            batch = page.get("rows", [])
-            rows.extend(tuple(record.get(name) for name, _ in columns) for record in batch)
-            if not batch or len(rows) >= max(total, int(page.get("rowCount") or 0)):
-                break
-        return columns, rows
+
+        first = _page(0)
+        columns: list[tuple[str, str]] = [
+            (field["name"], (field.get("type") or {}).get("name", ""))
+            for field in first.get("schema", [])
+        ]
+
+        def _rows() -> Iterator[tuple[Any, ...]]:
+            page, offset = first, 0
+            while True:
+                batch = page.get("rows", [])
+                for record in batch:
+                    yield tuple(record.get(name) for name, _ in columns)
+                offset += len(batch)
+                if not batch or offset >= max(total, int(page.get("rowCount") or 0)):
+                    return
+                page = _page(offset)
+
+        return columns, _rows()
 
 
 class _DremioSession:

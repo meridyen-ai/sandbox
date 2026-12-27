@@ -12,14 +12,19 @@ from __future__ import annotations
 
 import asyncio
 import re
+import weakref
 from dataclasses import dataclass, field
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 import sqlglot
 from sqlglot.tokens import TokenType
 
+from sandbox.connectors.base import BaseConnector, ConnectionPool
+from sandbox.connectors.limits import ResultLimit, in_flight
 from sandbox.core.config import get_config, SecurityConfig, ResourceLimitsConfig
+from sandbox.core.env import env_int
 from sandbox.core.exceptions import (
+    BusyError,
     SQLExecutionError,
     SecurityError,
     TimeoutError,
@@ -58,6 +63,8 @@ class SQLExecutionResult(ExecutionResult):
     row_count: int = 0
     total_rows_available: int | None = None  # Total before limit applied
     query_hash: str | None = None  # For caching/deduplication
+    # Gives the rows' bytes back to the process-wide budget; call once sent.
+    release: Callable[[], None] = field(default=lambda: None, repr=False)
 
     def to_dict(self) -> dict[str, Any]:
         result = super().to_dict()
@@ -379,10 +386,10 @@ class SQLExecutor(BaseExecutor[SQLExecutionResult]):
         super().__init__(config)
         self.validator = SQLValidator(security_config)
         self.masker = DataMasker(security_config)
-        # Stores (connector, raw_connection) tuples per connection_id
-        self._connection_pool: dict[str, tuple[Any, Any]] = {}
-        # Per-connection locks to serialize concurrent access (FreeTDS/pymssql is not thread-safe)
-        self._connection_locks: dict[str, asyncio.Lock] = {}
+        # One connector and its connection pool per source
+        self._sources: dict[str, BaseConnector] = {}
+        self._sources_lock = asyncio.Lock()
+        self._retiring: set[asyncio.Task] = set()
 
     async def validate(self, context: ExecutionContext, **kwargs: Any) -> list[str]:
         """Validate SQL execution request."""
@@ -433,6 +440,7 @@ class SQLExecutor(BaseExecutor[SQLExecutionResult]):
         metrics = ExecutionMetrics()
         self._log_start(context, "sql", query_preview=query[:100])
         plan: ExpansionPlan | None = None
+        limit: ResultLimit | None = None
 
         try:
             # Resolve virtual objects (custom queries, stored procedures) the
@@ -449,50 +457,26 @@ class SQLExecutor(BaseExecutor[SQLExecutionResult]):
                         materialized=[s.obj.name for s in plan.steps],
                     )
 
-            # Acquire per-connection lock to serialize concurrent access
-            # (FreeTDS/pymssql is not thread-safe for shared connections)
-            conn_id = context.connection_id or ""
-            if conn_id not in self._connection_locks:
-                self._connection_locks[conn_id] = asyncio.Lock()
-            lock = self._connection_locks[conn_id]
-
-            # Bound how long we wait for the per-connection lock. A single
-            # wedged query (e.g. one stuck on a silently-dropped remote socket)
-            # holds this lock; without a ceiling every following query for the
-            # same connection would queue behind it forever. Waiting up to the
-            # query timeout plus a small margin lets the holder's own timeout
-            # fire and release the lock first; only a genuinely stuck holder
-            # trips this and returns a clear error instead of hanging.
+            # One deadline for everything that follows: the wait for a free
+            # connection, connecting, and the query.
             timeout = context.get_timeout(self.config)
             max_rows = context.get_max_rows(self.config)
+            limit = ResultLimit(max_rows, shared=in_flight, timeout_seconds=timeout)
             try:
-                await asyncio.wait_for(lock.acquire(), timeout=timeout + 15)
+                rows, columns, truncated = await asyncio.wait_for(
+                    self._run(context.connection_id, query, parameters, limit, plan),
+                    timeout=timeout,
+                )
             except asyncio.TimeoutError:
+                limit.release()
                 raise TimeoutError(
-                    "Timed out waiting for a busy connection to free up; "
-                    "another query on this connection is not releasing it",
-                    timeout_seconds=timeout + 15,
+                    f"Query execution timed out after {timeout} seconds",
+                    timeout_seconds=timeout,
                     execution_type="sql",
                 )
-            try:
-                # Get connector and connection (database-agnostic)
-                connector, connection = await self._get_connection(context.connection_id)
-
-                try:
-                    rows, columns = await asyncio.wait_for(
-                        self._execute_query(
-                            connector, connection, query, parameters, max_rows, plan
-                        ),
-                        timeout=timeout,
-                    )
-                except asyncio.TimeoutError:
-                    raise TimeoutError(
-                        f"Query execution timed out after {timeout} seconds",
-                        timeout_seconds=timeout,
-                        execution_type="sql",
-                    )
-            finally:
-                lock.release()
+            except BaseException:
+                limit.release()
+                raise
 
             # Process results
             masked_rows, masked_cols = self.masker.mask_rows(
@@ -503,15 +487,16 @@ class SQLExecutor(BaseExecutor[SQLExecutionResult]):
             for col in columns:
                 col.is_masked = col.name in masked_cols
 
-            # Check row limit
-            if len(masked_rows) > max_rows:
-                total_available = len(masked_rows)
+            # Reading stops at one row past the limit, or at the byte budget.
+            # total_rows_available is not a count: it says there was more.
+            if truncated or len(masked_rows) > max_rows:
                 masked_rows = masked_rows[:max_rows]
+                total_available = len(masked_rows) + 1
                 logger.warning(
                     "row_limit_applied",
                     request_id=context.request_id,
-                    total_rows=total_available,
-                    returned_rows=max_rows,
+                    returned_rows=len(masked_rows),
+                    bytes_read=limit.bytes,
                 )
             else:
                 total_available = None
@@ -528,16 +513,21 @@ class SQLExecutor(BaseExecutor[SQLExecutionResult]):
                 rows=masked_rows,
                 row_count=len(masked_rows),
                 total_rows_available=total_available,
+                release=limit.release,
             )
+            # Backstop: a result nobody released still gives its bytes back.
+            weakref.finalize(result, limit.release)
 
             self._log_complete(context, result, "sql", rows_returned=len(masked_rows))
             return result
 
-        except TimeoutError:
+        except (TimeoutError, BusyError):
             raise
         except SecurityError:
             raise
         except Exception as e:
+            if limit is not None:
+                limit.release()
             metrics.complete()
             self._log_error(context, e, "sql")
             # Scrubbed and without `cause`: a database error raised while running
@@ -549,51 +539,75 @@ class SQLExecutor(BaseExecutor[SQLExecutionResult]):
                 cause=e if plan is None or plan.noop else None,
             )
 
-    async def _get_connection(self, connection_id: str | None) -> tuple[Any, Any]:
-        """Get connector and connection from pool.
+    async def _source(self, connection_id: str | None) -> BaseConnector:
+        """The connector of a source, with its connection pool.
 
-        Returns a (connector, raw_connection) tuple. The connector provides
-        a database-agnostic execute() interface so SQLExecutor never calls
-        driver-specific APIs directly.
+        The pool holds 3 connections by default (``SANDBOX_SQL_POOL_SIZE``),
+        fewer or more for one source with ``extra_params["pool_size"]``, and
+        never more than its ``max_pool_size``.
         """
         if not connection_id:
             raise ValidationError("Connection ID is required")
 
-        # Check cache and validate existing connection
-        if connection_id in self._connection_pool:
-            connector, connection = self._connection_pool[connection_id]
-            # Validate the cached connection is still alive
+        async with self._sources_lock:
+            # Pools of connections that were deleted since.
+            for known in list(self._sources):
+                if get_config().get_connection(known) is None:
+                    self._retire(self._sources.pop(known))
+
+            conn_config = get_config().get_connection(connection_id)
+            if not conn_config:
+                raise ValidationError(f"Connection not found: {connection_id}")
+
+            connector = self._sources.get(connection_id)
+            if connector is not None:
+                if connector.config == conn_config:
+                    return connector
+                self._retire(connector)  # the connection was edited
+
+            from sandbox.connectors import get_connector
+
+            connector = get_connector(conn_config.db_type, config=conn_config)
             try:
-                is_valid = await asyncio.wait_for(
-                    connector.test_connection(connection),
-                    timeout=5.0,
-                )
-            except Exception:
-                is_valid = False
+                size = int(conn_config.extra_params.get("pool_size") or 0)
+            except (TypeError, ValueError):
+                size = 0
+            size = size or env_int("SANDBOX_SQL_POOL_SIZE", 3)
+            connector._pool = ConnectionPool(
+                connector=connector,
+                min_size=0,
+                max_size=max(1, min(size, conn_config.max_pool_size)),
+                acquire_timeout=env_int("SANDBOX_SQL_QUEUE_TIMEOUT", 30),
+                connection_timeout=float(conn_config.connection_timeout),
+                max_waiting=env_int("SANDBOX_SQL_QUEUE_LIMIT", 20, minimum=0),
+            )
+            self._sources[connection_id] = connector
+            return connector
 
-            if is_valid:
-                return connector, connection
+    def _retire(self, connector: BaseConnector) -> None:
+        """Close a source's pool without making anyone wait for it: closing a
+        connection to a dead host takes a while, and every source needs the lock."""
+        task = asyncio.create_task(connector._pool.retire())
+        self._retiring.add(task)
+        task.add_done_callback(self._retiring.discard)
 
-            # Connection is stale, discard and recreate
-            try:
-                await connector.close_connection(connection)
-            except Exception:
-                pass
-            del self._connection_pool[connection_id]
-
-        # Get connection config
-        config = get_config()
-        conn_config = config.get_connection(connection_id)
-        if not conn_config:
-            raise ValidationError(f"Connection not found: {connection_id}")
-
-        # Create connector + connection (database-agnostic)
-        from sandbox.connectors import get_connector
-
-        connector = get_connector(conn_config.db_type, config=conn_config)
-        connection = await connector.connect()
-        self._connection_pool[connection_id] = (connector, connection)
-        return connector, connection
+    async def _run(
+        self,
+        connection_id: str | None,
+        query: str,
+        parameters: dict[str, Any] | None,
+        limit: ResultLimit,
+        plan: ExpansionPlan | None,
+    ) -> tuple[list[dict[str, Any]], list[ColumnInfo], bool]:
+        connector = await self._source(connection_id)
+        pool = connector._pool
+        async with pool.acquire() as connection:
+            rows, columns, truncated = await self._execute_query(
+                connector, connection, query, parameters, limit, plan
+            )
+            if truncated:
+                pool.discard(connection)  # it may still hold unread rows
+        return rows, columns, truncated
 
     async def _execute_query(
         self,
@@ -601,9 +615,9 @@ class SQLExecutor(BaseExecutor[SQLExecutionResult]):
         connection: Any,
         query: str,
         parameters: dict[str, Any] | None,
-        max_rows: int,
+        limit: ResultLimit,
         plan: ExpansionPlan | None = None,
-    ) -> tuple[list[dict[str, Any]], list[ColumnInfo]]:
+    ) -> tuple[list[dict[str, Any]], list[ColumnInfo], bool]:
         """Execute query via the connector's database-agnostic interface.
 
         Uses connector.execute() which returns a unified QueryResult
@@ -614,39 +628,33 @@ class SQLExecutor(BaseExecutor[SQLExecutionResult]):
             # where the connector can (PostgreSQL, MySQL). A query that uses a
             # virtual object runs as before - a stored procedure or function
             # behind one may legitimately write (temp tables, its own logs).
-            result = await connector.execute_read_only(connection, query, parameters)
+            result = await connector.execute_read_only(
+                connection, query, parameters, limit=limit
+            )
         else:
             result = await execute_plan(
-                connector, connection, plan, original_sql=query, parameters=parameters
+                connector, connection, plan,
+                original_sql=query, parameters=parameters, limit=limit,
             )
 
-        if not result.rows:
-            columns = [
-                ColumnInfo(name=name, data_type=dtype)
-                for name, dtype in zip(result.columns, result.column_types)
-            ]
-            return [], columns
-
-        # Build column info from the connector's QueryResult
         columns = [
             ColumnInfo(name=name, data_type=dtype)
             for name, dtype in zip(result.columns, result.column_types)
         ]
 
-        # Convert tuples to dicts, limit to max_rows + 1 for truncation detection
-        limit = max_rows + 1
-        rows = [
-            dict(zip(result.columns, row))
-            for row in result.rows[:limit]
-        ]
+        # Convert tuples to dicts, in place so both are never held at once
+        rows = result.rows
+        for i, row in enumerate(rows):
+            rows[i] = dict(zip(result.columns, row))
 
-        return rows, columns
+        return rows, columns, result.truncated
 
     async def close(self) -> None:
-        """Close all connections in the pool."""
-        for connector, connection in self._connection_pool.values():
+        """Close all connections."""
+        sources, self._sources = list(self._sources.values()), {}
+        await asyncio.gather(*self._retiring, return_exceptions=True)
+        for connector in sources:
             try:
-                await connector.close_connection(connection)
+                await connector.close_pool()
             except Exception as e:
                 logger.warning("connection_close_error", error=str(e))
-        self._connection_pool.clear()

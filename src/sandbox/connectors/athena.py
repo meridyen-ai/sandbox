@@ -9,8 +9,9 @@ connection's user name and the secret key its password.
 from __future__ import annotations
 
 import time
+from itertools import chain
 from decimal import Decimal
-from typing import Any
+from typing import Any, Iterable, Iterator
 from urllib.parse import urlparse
 
 from sandbox.connectors.dbapi import DBAPIConnector, SimpleCursor, sql_literal
@@ -42,7 +43,7 @@ class _AthenaCursor(SimpleCursor):
         super().__init__()
         self._session = session
 
-    def _run(self, sql: str) -> tuple[list[tuple[str, str]], list[tuple[Any, ...]]]:
+    def _run(self, sql: str) -> tuple[list[tuple[str, str]], Iterable[tuple[Any, ...]]]:
         session = self._session
         client = session.client
         query_id = client.start_query_execution(QueryString=sql, **session.request)[
@@ -63,31 +64,31 @@ class _AthenaCursor(SimpleCursor):
             time.sleep(delay)
             delay = min(delay * 1.5, 2.0)
 
-        columns: list[tuple[str, str]] = []
-        rows: list[tuple[Any, ...]] = []
-        pages = client.get_paginator("get_query_results").paginate(QueryExecutionId=query_id)
-        for index, page in enumerate(pages):
-            result = page["ResultSet"]
-            if index == 0:
-                columns = [
-                    (info["Name"], info["Type"])
-                    for info in result["ResultSetMetadata"]["ColumnInfo"]
-                ]
-            for data in result["Rows"]:
-                rows.append(
-                    tuple(
+        pages = iter(client.get_paginator("get_query_results").paginate(QueryExecutionId=query_id))
+        first = next(pages, None)
+        if first is None:
+            return [], []
+        columns: list[tuple[str, str]] = [
+            (info["Name"], info["Type"])
+            for info in first["ResultSet"]["ResultSetMetadata"]["ColumnInfo"]
+        ]
+
+        def _rows() -> Iterator[tuple[Any, ...]]:
+            # A SELECT's first row repeats the column names.
+            header = execution.get("StatementType") == "DML"
+            for page in chain([first], pages):
+                for data in page["ResultSet"]["Rows"]:
+                    row = tuple(
                         _value(cell.get("VarCharValue"), columns[i][1])
                         for i, cell in enumerate(data["Data"])
                     )
-                )
-        # A SELECT's first row repeats the column names.
-        if (
-            execution.get("StatementType") == "DML"
-            and rows
-            and list(rows[0]) == [name for name, _ in columns]
-        ):
-            rows = rows[1:]
-        return columns, rows
+                    if header:
+                        header = False
+                        if list(row) == [name for name, _ in columns]:
+                            continue
+                    yield row
+
+        return columns, _rows()
 
 
 class _AthenaSession:
