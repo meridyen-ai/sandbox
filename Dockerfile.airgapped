@@ -20,7 +20,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /build
 
-COPY pyproject.toml ./
+COPY pyproject.toml security-constraints.txt ./
 COPY README.md ./
 COPY src/sandbox/__init__.py src/sandbox/
 
@@ -29,7 +29,7 @@ ENV PATH="/opt/venv/bin:$PATH"
 
 # Install airgapped (LLM) plus core SQL connectors so execute/sql works (asyncpg, pymssql, etc.)
 RUN pip install --upgrade pip setuptools wheel && \
-    pip install --no-cache-dir ".[airgapped,postgresql,mysql,mssql]"
+    pip install --no-cache-dir -c security-constraints.txt ".[airgapped,postgresql,mysql,mssql]"
 
 # -----------------------------------------------------------------------------
 # Production Runtime with Local LLM

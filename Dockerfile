@@ -43,7 +43,7 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
 WORKDIR /build
 
 # Copy only requirements first for better caching
-COPY pyproject.toml ./
+COPY pyproject.toml security-constraints.txt ./
 COPY README.md ./
 COPY src/sandbox/__init__.py src/sandbox/
 
@@ -76,6 +76,7 @@ ARG DEPS_EXTRA=all-databases
 RUN --mount=type=cache,target=/root/.cache/uv,sharing=locked \
     uv pip install --index-strategy unsafe-best-match \
         --extra-index-url https://download.pytorch.org/whl/cpu \
+        -c security-constraints.txt \
         ".[${DEPS_EXTRA}]"
 
 # Remove pymupdf_layout, which uv pulls in as a pymupdf4llm dependency.
