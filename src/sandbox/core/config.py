@@ -10,6 +10,7 @@ Centralized configuration using Pydantic Settings with support for:
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -430,35 +431,77 @@ def get_config() -> SandboxConfig:
                 break
 
     # Load persisted connections from postgres (with JSON file migration)
+    global _stored_connections_loaded
     try:
-        from sandbox.core.connection_store import init_connection_store, list_connections
-        from pydantic import SecretStr as _SecretStr
-
-        init_connection_store()
-
-        for row in list_connections():
-            # One stored row this build cannot read (a database type it does not
-            # know, a missing field) must not cost the sandbox every other connection.
-            try:
-                conn_data = dict(row)
-                conn_data["password"] = _SecretStr(conn_data.get("password", ""))
-                conn_data["db_type"] = DatabaseType(normalize_db_type(conn_data["db_type"]))
-                conn = DatabaseConnectionConfig(**conn_data)
-            except Exception as row_error:
-                logger.error(
-                    "Skipped stored connection %s (%s): %s",
-                    row.get("id"), row.get("name"), row_error,
-                )
-                continue
-            if not any(c.id == conn.id for c in config.database_connections):
-                config.database_connections.append(conn)
-
-        logger.info("Loaded %d connections from postgres", len(config.database_connections))
+        add_stored_connections(config, read_stored_connections())
+        _stored_connections_loaded = True
     except Exception as e:
+        _stored_connections_loaded = False
         logger.error("Failed to load connections from postgres, falling back to JSON: %s", e)
         load_persisted_connections(config)
 
     return config
+
+
+# False while the last start could not read the connections out of postgres.
+_stored_connections_loaded = False
+
+
+def stored_connections_loaded() -> bool:
+    """Whether the saved connections were read out of postgres."""
+    return _stored_connections_loaded
+
+
+def read_stored_connections() -> list[DatabaseConnectionConfig]:
+    """Read every saved connection out of postgres. Raises when postgres does not answer."""
+    from sandbox.core.connection_store import init_connection_store, list_connections
+
+    init_connection_store()
+
+    connections: list[DatabaseConnectionConfig] = []
+    for row in list_connections():
+        # One stored row this build cannot read (a database type it does not
+        # know, a missing field) must not cost the sandbox every other connection.
+        try:
+            conn_data = dict(row)
+            conn_data["password"] = SecretStr(conn_data.get("password", ""))
+            conn_data["db_type"] = DatabaseType(normalize_db_type(conn_data["db_type"]))
+            connections.append(DatabaseConnectionConfig(**conn_data))
+        except Exception as row_error:
+            logger.error(
+                "Skipped stored connection %s (%s): %s",
+                row.get("id"), row.get("name"), row_error,
+            )
+    return connections
+
+
+def add_stored_connections(config: SandboxConfig, stored: list[DatabaseConnectionConfig]) -> None:
+    """Add the saved connections the configuration does not hold yet."""
+    known = {c.id for c in config.database_connections}
+    config.database_connections.extend(c for c in stored if c.id not in known)
+    logger.info("Loaded %d connections from postgres", len(config.database_connections))
+
+
+async def load_stored_connections_when_ready(first_wait: float = 1.0, longest_wait: float = 10.0) -> None:
+    """Keep trying to read the saved connections until postgres answers.
+
+    After a server restart this service can be up before its postgres is. Without
+    this it would run with no connections until somebody restarted it.
+    """
+    global _stored_connections_loaded
+    wait = first_wait
+    while not _stored_connections_loaded:
+        await asyncio.sleep(wait)
+        try:
+            # Read on a worker thread; add on the event loop, where the routes
+            # that create and delete connections change the same list.
+            stored = await asyncio.to_thread(read_stored_connections)
+        except Exception as e:
+            wait = min(wait * 2, longest_wait)
+            logger.warning("Saved connections still not readable, next try in %.0f s: %s", wait, e)
+            continue
+        add_stored_connections(get_config(), stored)
+        _stored_connections_loaded = True
 
 
 def load_persisted_connections(config: SandboxConfig) -> None:

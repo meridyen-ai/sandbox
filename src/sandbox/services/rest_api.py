@@ -32,7 +32,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator, model_validator
 import jwt
 
-from sandbox.core.config import get_config
+from sandbox.core.config import get_config, load_stored_connections_when_ready, stored_connections_loaded
 from sandbox.core.exceptions import (
     SandboxError,
     AuthenticationError,
@@ -975,6 +975,11 @@ def create_rest_app() -> FastAPI:
         except Exception as e:
             logger.error(f"Failed to initialize api_keys table: {e}")
 
+        # Postgres was not ready when this process started: do then what was missed.
+        late_start: asyncio.Task[None] | None = None
+        if not stored_connections_loaded():
+            late_start = asyncio.create_task(app.state.finish_start_when_ready())
+
         # Initialize executors
         app.state.sql_executor = SQLExecutor()
         app.state.python_executor = PythonExecutor()
@@ -992,6 +997,8 @@ def create_rest_app() -> FastAPI:
 
         # Shutdown
         logger.info("rest_api_stopping")
+        if late_start:
+            late_start.cancel()
         await app.state.sql_executor.close()
 
         # Close auth provider
@@ -3702,6 +3709,17 @@ def register_routes(app: FastAPI) -> None:
             conn.commit()
         app.state.document_tables_ready = True
         logger.info("document_kb_tables_ensured")
+
+    async def _finish_start_when_ready() -> None:
+        """Load the saved connections and make the tables once postgres answers."""
+        await load_stored_connections_when_ready()
+        for make in (_init_api_keys_table, _ensure_doc_kb_tables, _ensure_vector_indexes):
+            try:
+                await asyncio.to_thread(make)
+            except Exception as e:
+                logger.error("late_start_step_failed", step=make.__name__, error=str(e))
+
+    app.state.finish_start_when_ready = _finish_start_when_ready
 
     # Initialize tables on startup
     try:
